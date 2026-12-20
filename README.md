@@ -18,6 +18,15 @@ Editor numbers with collections checks on.
 
 Video: https://www.youtube.com/watch?v=vscjLy909bU
 
+### Optional: animating the crowd
+
+This package moves the crowd and works on its own. To animate thousands of bodies without an `Animator` on each, add the pair that fits your game:
+
+| Your game | Bakes and plays the animations | Connects them to this crowd |
+| --- | --- | --- |
+| **3D** | [MiVertexAnimation](https://github.com/innocentmiau/MiVertexAnimation) | [MiHordeAnimation](https://github.com/innocentmiau/MiHordeAnimation) |
+| **2D** | [MiSpritesAnimation](https://github.com/innocentmiau/MiSpritesAnimation) | [MiHordeSprites](https://github.com/innocentmiau/MiHordeSprites) |
+
 ---
 
 ## Features
