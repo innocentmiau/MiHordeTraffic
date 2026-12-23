@@ -5,6 +5,23 @@ All notable changes to this package are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0]
+
+A grid that a script can move, for maps bigger than the grid. The package never moves it on its own.
+
+### Added
+
+- **`HordeFlowFieldDriver.MoveGrid(centre)` and `ShiftGrid(cells)`.** Move the grid by whole cells, keeping everything known about the cells still inside it: ground, obstacles, gates, congestion and the route to the target. Only the strip that came into view is new, and it is sampled over the next frames, **Cells Sampled Per Frame** at a time, so a move does not stutter. Moving 32 columns of a 128 by 128 grid took about 2.5 ms in the editor, plus two frames of sampling.
+- **`GridMoved` event, `GridBounds`, `GridCentre`, `IsInsideGrid` and `IsSamplingGrid`** on the driver.
+- **Outside Grid** on `HordeFlowMovement`. `WALK_TO_GRID` walks a body outside the grid straight at its nearest edge. `TELEPORT_TO_GRID` puts it on the nearest walkable cell near the edge with a route to the target.
+- **`HordeAgent.Teleport(position)`** and the **`HordeAgent.Teleported`** event, raised for both kinds of jump so a jump is not read as movement.
+- **`FlowCrowd2DGridFollower`** in the Flow Field Crowd 2D sample, which keeps the grid centred on the player.
+
+### Fixed
+
+- **Baking the grid again forgot every obstacle.** A bake started from bare ground, so `HordeObstacle`s and gates that were enabled stopped blocking, and disabling one later took the count below zero. The driver now remembers every block in force and lays it on a new bake.
+- **A body outside the grid walked at the target**, even through walls, when nothing walkable was within the recovery radius. It now walks to the nearest edge of the grid, which is the shortest way back onto ground the grid knows about.
+
 ## [0.8.1]
 
 ### Fixed

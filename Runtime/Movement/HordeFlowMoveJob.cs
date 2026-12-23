@@ -237,6 +237,16 @@ namespace MiHordeTraffic.Movement
         public HordeGoalArea Goal;
         public int RecoverySearchRadius;
 
+        /*
+         * A body outside the grid is put back on it rather than walked there. Only ever onto ground with a route, and only
+         * near the edge: right after the grid moves the new strip is not sampled yet, and landing past it would put a body
+         * further in than it should be, possibly on screen. Until there is somewhere near the edge to land, it walks.
+         */
+        public bool TeleportOutsideGrid;
+
+        // One for each body put back on the grid this step, so the mover can tell it afterwards.
+        [WriteOnly] public NativeArray<byte> Teleported;
+
         [WriteOnly] public NativeArray<float3> Positions;
 
         /*
@@ -285,6 +295,56 @@ namespace MiHordeTraffic.Movement
         /// <summary>
         /// A direction to the closest cell worth standing on, preferring one the goal can be reached from.
         /// </summary>
+        /// <summary>
+        /// Which way, and how far, to the nearest point inside the grid, for a body standing outside it.
+        /// </summary>
+        private float3 TowardsGrid(float3 position)
+        {
+            float2 min = Grid.Origin.xz + Grid.CellSize * .5f;
+            float2 max = Grid.Origin.xz + new float2(Grid.Width - .5f, Grid.Height - .5f) * Grid.CellSize;
+            float2 offset = math.clamp(position.xz, min, max) - position.xz;
+
+            return new float3(offset.x, 0f, offset.y);
+        }
+
+        /// <summary>
+        /// The nearest cell to a body outside the grid that it could stand on and walk to the goal from, searched from the edge inwards.
+        /// </summary>
+        private bool TryLanding(float3 position, out int landing)
+        {
+            int2 origin = math.clamp(Grid.CellOf(position), int2.zero, new int2(Grid.Width - 1, Grid.Height - 1));
+            float bestDistance = float.MaxValue;
+
+            landing = -1;
+
+            for (int radius = 0; radius <= RecoverySearchRadius; radius++)
+            {
+                for (int z = -radius; z <= radius; z++)
+                for (int x = -radius; x <= radius; x++)
+                {
+                    if (math.abs(x) != radius && math.abs(z) != radius) continue;
+
+                    int2 cell = origin + new int2(x, z);
+                    if (!Grid.Contains(cell)) continue;
+
+                    int index = Grid.IndexOf(cell);
+
+                    if (Walkable[index] == 0 || Gated[index] > 0 || Integration[index] == float.MaxValue) continue;
+
+                    float distance = math.distancesq(Grid.CentreOf(cell).xz, position.xz);
+
+                    if (distance >= bestDistance) continue;
+
+                    bestDistance = distance;
+                    landing = index;
+                }
+
+                if (landing >= 0) return true;
+            }
+
+            return false;
+        }
+
         private float3 NearestFooting(float3 position)
         {
             int2 origin = Grid.CellOf(position);
@@ -458,6 +518,8 @@ namespace MiHordeTraffic.Movement
         {
             float3 position = Plane.ToGrid(transform.position);
 
+            Teleported[index] = 0;
+
             /*
              * Everything that costs is below this, so a frozen body pays a transform read and a branch. Its
              * position is still published, because the congestion pass reads that array to work out which cells
@@ -479,6 +541,27 @@ namespace MiHordeTraffic.Movement
             }
 
             int cell = Grid.IndexOf(position);
+
+            if (cell < 0 && TeleportOutsideGrid && TryLanding(position, out int landing))
+            {
+                float3 landed = Grid.CentreOf(Grid.CellAt(landing));
+
+                // Keeps its own depth in 2D, the same as walking does, and stands on the ground in 3D.
+                landed.y = FollowGround ? Height[landing] : position.y;
+
+                transform.position = Plane.ToWorld(landed);
+
+                Positions[index] = landed;
+                LastPosition[index] = landed;
+                Reference[index] = 0f;
+                OpenSpeed[index] = 0f;
+                CurrentSpeed[index] = 0f;
+                Arrived[index] = 0;
+                Stalled[index] = 0;
+                StallTime[index] = 0f;
+                Teleported[index] = 1;
+                return;
+            }
 
             /*
              * Arrival is measured against the goal rather than left to the field, because the field points at the
@@ -683,7 +766,7 @@ namespace MiHordeTraffic.Movement
                  * It matters as cost as much as correctness. A crowd shut behind a gate is thousands of bodies
                  * each scanning out to the recovery radius every frame to be told what is already known.
                  */
-                float3 rescue = onWalkable ? float3.zero : NearestFooting(position);
+                float3 rescue = cell < 0 ? TowardsGrid(position) : onWalkable ? float3.zero : NearestFooting(position);
 
                 /*
                  * The straight line is for a body the grid cannot place at all, and used to be for a body standing

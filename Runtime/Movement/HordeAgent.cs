@@ -91,6 +91,16 @@ namespace MiHordeTraffic.Movement
         /// </summary>
         public event Action<bool> SeparationSettledChanged;
 
+        /*
+         * Raised for both kinds of jump, one a script asked for with Teleport and one the mover made to put a body back
+         * on a grid that moved away from it. Anything measuring speed from how far a body went since it last looked needs
+         * to start again from here, or the jump reads as one very fast step.
+         */
+        /// <summary>
+        /// Raised after this body is moved somewhere without walking there.
+        /// </summary>
+        public event Action<HordeAgent> Teleported;
+
         /// <summary>
         /// What is currently moving every horde agent.
         /// </summary>
@@ -266,6 +276,27 @@ namespace MiHordeTraffic.Movement
             SetWantsToMove(true);
             StopAgent(false);
         }
+
+        /// <summary>
+        /// Moves this body somewhere without walking there, so the jump is not read as movement by the crowd or by anything listening to Teleported.
+        /// </summary>
+        /// <param name="position">Where to put it, in world space.</param>
+        public void Teleport(Vector3 position)
+        {
+            HordeFlowMovement movement = HordeFlowMovement.Instance;
+
+            // The mover's job may be writing this transform right now.
+            if (movement) movement.CompletePending();
+
+            if (agent && agent.isActiveAndEnabled && agent.isOnNavMesh) agent.Warp(position);
+            else transform.position = position;
+
+            if (movement) movement.ForgetMotion(this);
+
+            RaiseTeleported();
+        }
+
+        internal void RaiseTeleported() => Teleported?.Invoke(this);
 
         private void StopAgent(bool stopped)
         {

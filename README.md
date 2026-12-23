@@ -39,6 +39,7 @@ This package moves the crowd and works on its own. To animate thousands of bodie
 - **Shaped targets.** A box or sphere goal, so a crowd surrounds a building instead of queueing at one corner.
 - **Terrain height.** Hills cost more than flat ground; ledges can be refused.
 - **Top down 2D.** The same crowd on the XY plane, with walls read from 2D colliders and tilemaps, so no navmesh is needed. Or read from a NavMeshPlus navmesh, if your project already bakes one.
+- **A grid that moves.** Your script can move the grid to follow the player across a map bigger than any grid worth paying for. Everything it already knew is kept.
 - **Freeze and resume.** A frozen body costs nothing and still occupies its ground.
 - **Runtime technique switching**, so you can measure this against stock `NavMeshAgent` on the same crowd.
 - **Presets** for everything where "is 5 a lot?" has no answer, plus a scene setup tool and a live advisor.
@@ -161,6 +162,43 @@ Set **Kind** to `GATE` and the ground stays routable but not walkable. The crowd
 Without this a closed route is simply no route, so the crowd steers straight at the goal and piles against whatever is in the way, often a wall nowhere near the door.
 
 **Gate Penalty** on the driver is how many cells of detour a shut gate is worth. High enough that an open route always wins, finite so that when everything is shut they still queue at the nearest door.
+
+---
+
+## Moving the grid
+
+For a map larger than the grid you want to pay for, keep the grid a bit bigger than the screen and move it with the player. **The package never moves it on its own.** Your script decides when:
+
+```csharp
+HordeFlowFieldDriver driver = HordeFlowFieldDriver.Instance;
+
+driver.MoveGrid(player.position);           // centres it on a point, snapped to whole cells
+driver.ShiftGrid(new Vector2Int(16, 0));    // or moves it by a number of cells
+```
+
+Set the driver up for it first: turn **Fit To Level** off, and set **Bounds** to the size you want, centred where play starts.
+
+When it moves:
+
+- **Everything still inside is kept**: the ground, obstacles, gates, congestion and the route to the target. The crowd keeps walking without a pause, and nothing is baked again.
+- **Only the strip that came into view is new.** It is sampled over the next few frames, **Cells Sampled Per Frame** at a time, so moving does not stutter. Until it is done, that strip counts as no ground. Walls have to exist there before the grid reaches them, so load map chunks a little beyond the grid's edge.
+- **`HordeObstacle`s and gates are remembered**, so one that left the grid blocks again when it comes back in.
+- **`GridMoved`** is raised, with how far it moved, for a minimap or anything else that cares.
+
+Move it now and then, when the player is a fair way from the middle, rather than every frame. The **Flow Field Crowd 2D** sample has `FlowCrowd2DGridFollower`, which does exactly that.
+
+`GridBounds`, `GridCentre`, `IsInsideGrid(position)` and `IsSamplingGrid` tell you where the grid is and whether it is ready.
+
+### Bodies outside the grid
+
+A body ends up outside when the grid moves away from it. **Outside Grid** on `HordeFlowMovement` decides what it does:
+
+| | |
+| --- | --- |
+| `WALK_TO_GRID` (default) | walks straight at the nearest edge, through walls, then finds walkable ground once inside |
+| `TELEPORT_TO_GRID` | is put on the nearest walkable cell near the edge that has a route to the target. It waits until the new strip is ready, so it never lands deeper in than it should |
+
+To move a body yourself, for example to bring one left far behind back in front of the player, call **`HordeAgent.Teleport(position)`**. Both kinds of jump raise **`HordeAgent.Teleported`**, so anything measuring speed from movement can ignore the jump. MiHordeSprites already does.
 
 ---
 
@@ -301,7 +339,7 @@ Markers are stripped from non development builds, and the report says so rather 
 - **Top down 2D only.** 2D runs on the XY plane as a floor seen from above. Side view platformers, where gravity pulls along Y, are not something a flow field over a floor describes.
 - **One goal at a time.** The whole crowd expands from a single target, though that target can have a shape.
 - **No routing to unreachable goals.** A crowd sealed off from the target holds position rather than walking to the closest point it can reach. **Unreachable Goal** switches it back to pressing towards the target.
-- **Baked walkability.** Level geometry changes need a re-bake; runtime obstacles do not.
+- **Baked walkability.** Level geometry changes need a re-bake, or for the part that comes into view, a grid move. Runtime obstacles need neither.
 
 ---
 

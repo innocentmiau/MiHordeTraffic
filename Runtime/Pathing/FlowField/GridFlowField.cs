@@ -86,6 +86,23 @@ namespace MiHordeTraffic.Pathing.FlowField
         private NativeArray<byte> _walkableSnapshot;
         private NativeArray<int> _gatedSnapshot;
 
+        /*
+         * What the walkability source said about each cell, before the edge clearance was taken off. A moved grid needs it:
+         * the cells along the old edge were eroded as though the world stopped there, and once new ground arrives beside
+         * them they have to be worked out again from what was really sampled, not from what the erosion left.
+         */
+        private NativeArray<byte> _sampled;
+
+        /*
+         * Cells that came into view when the grid moved and have not been asked about yet. They count as no ground
+         * until their whole batch is done, so ground appears in one piece rather than in rows as it is sampled.
+         */
+        private NativeArray<byte> _unsampled;
+        private readonly List<int> _toSample = new List<int>();
+        private int _toSampleNext;
+        private int2 _sampledMin;
+        private int2 _sampledMax;
+
 
 #if UNITY_EDITOR
         /*
@@ -224,6 +241,10 @@ namespace MiHordeTraffic.Pathing.FlowField
             _integrationBack = new NativeArray<float>(count, Allocator.Persistent);
             _height = new NativeArray<float>(count, Allocator.Persistent);
             _density = new NativeArray<float>(count, Allocator.Persistent);
+            _sampled = new NativeArray<byte>(count, Allocator.Persistent);
+            _unsampled = new NativeArray<byte>(count, Allocator.Persistent);
+            _toSample.Clear();
+            _toSampleNext = 0;
             _heap = new NativeList<GridFlowFieldBuildJob.HeapEntry>(math.max(count / 4, 64), Allocator.Persistent);
             _goalIndex = new NativeArray<int>(1, Allocator.Persistent);
 
@@ -248,6 +269,8 @@ namespace MiHordeTraffic.Pathing.FlowField
                     walkable++;
                 }
             }
+
+            NativeArray<byte>.Copy(_walkable, _sampled, count);
 
             if (edgeClearance > 0f) walkable = Erode(edgeClearance);
 
@@ -287,31 +310,7 @@ namespace MiHordeTraffic.Pathing.FlowField
             {
                 if (source[i] == 0) continue;
 
-                int2 cell = Grid.CellAt(i);
-                bool keep = true;
-
-                for (int z = -reach; z <= reach && keep; z++)
-                for (int x = -reach; x <= reach && keep; x++)
-                {
-                    int2 neighbour = cell + new int2(x, z);
-
-                    bool blocked = !Grid.Contains(neighbour) || source[Grid.IndexOf(neighbour)] == 0;
-                    if (!blocked) continue;
-
-                    /*
-                     * Measured to the near edge of the unwalkable cell rather than to its centre, because what a
-                     * body wants clearance from is where the ground stops, and that is half a cell nearer than the
-                     * middle of the cell describing it.
-                     *
-                     * Centre to centre overstated every gap by that half cell, and at the default settings it
-                     * overstated it past the setting itself: a metre of cells with half a metre of clearance
-                     * compared one against a half and eroded nothing at all, so the field silently did nothing for
-                     * anyone who had not raised it above their cell size.
-                     */
-                    float2 gap = math.max(math.abs(new float2(x, z)) - .5f, 0f) * Grid.CellSize;
-
-                    if (math.lengthsq(gap) <= clearanceSquared) keep = false;
-                }
+                bool keep = IsClearOfEdges(source, Grid.CellAt(i), reach, clearanceSquared);
 
                 if (keep) walkable++;
                 else _walkable[i] = 0;
@@ -320,6 +319,36 @@ namespace MiHordeTraffic.Pathing.FlowField
             source.Dispose();
 
             return walkable;
+        }
+
+        private bool IsClearOfEdges(NativeArray<byte> source, int2 cell, int reach, float clearanceSquared)
+        {
+            bool keep = true;
+
+            for (int z = -reach; z <= reach && keep; z++)
+            for (int x = -reach; x <= reach && keep; x++)
+            {
+                int2 neighbour = cell + new int2(x, z);
+
+                bool blocked = !Grid.Contains(neighbour) || source[Grid.IndexOf(neighbour)] == 0;
+                if (!blocked) continue;
+
+                /*
+                 * Measured to the near edge of the unwalkable cell rather than to its centre, because what a
+                 * body wants clearance from is where the ground stops, and that is half a cell nearer than the
+                 * middle of the cell describing it.
+                 *
+                 * Centre to centre overstated every gap by that half cell, and at the default settings it
+                 * overstated it past the setting itself: a metre of cells with half a metre of clearance
+                 * compared one against a half and eroded nothing at all, so the field silently did nothing for
+                 * anyone who had not raised it above their cell size.
+                 */
+                float2 gap = math.max(math.abs(new float2(x, z)) - .5f, 0f) * Grid.CellSize;
+
+                if (math.lengthsq(gap) <= clearanceSquared) keep = false;
+            }
+
+            return keep;
         }
 
         /// <summary>
@@ -435,7 +464,20 @@ namespace MiHordeTraffic.Pathing.FlowField
         /// <param name="delta">One to block, minus one to unblock.</param>
         /// <param name="kind">Whether the ground is taken away or merely shut.</param>
         /// <returns>True when the grid changed and the field needs expanding again.</returns>
-        public bool ApplyBlock(Bounds area, float clearance, int delta, HordeBlockKind kind = HordeBlockKind.SOLID)
+        public bool ApplyBlock(Bounds area, float clearance, int delta, HordeBlockKind kind = HordeBlockKind.SOLID) =>
+            ApplyBlock(area, clearance, delta, kind, int2.zero, new int2(Grid.Width - 1, Grid.Height - 1));
+
+        /// <summary>
+        /// Blocks or unblocks the cells an area covers, touching only the cells inside a rectangle of the grid.
+        /// </summary>
+        /// <param name="area">World area the structure covers, in grid space.</param>
+        /// <param name="clearance">Extra margin to block around it.</param>
+        /// <param name="delta">One to block, minus one to unblock.</param>
+        /// <param name="kind">Whether the ground is taken away or merely shut.</param>
+        /// <param name="limitMin">Lowest cell that may be changed.</param>
+        /// <param name="limitMax">Highest cell that may be changed.</param>
+        /// <returns>True when the grid changed and the field needs expanding again.</returns>
+        public bool ApplyBlock(Bounds area, float clearance, int delta, HordeBlockKind kind, int2 limitMin, int2 limitMax)
         {
             if (!IsBaked || delta == 0) return false;
 
@@ -444,8 +486,8 @@ namespace MiHordeTraffic.Pathing.FlowField
             int2 min = Grid.CellOf(new float3(area.min.x - margin, 0f, area.min.z - margin));
             int2 max = Grid.CellOf(new float3(area.max.x + margin, 0f, area.max.z + margin));
 
-            min = math.max(min, int2.zero);
-            max = math.min(max, new int2(Grid.Width - 1, Grid.Height - 1));
+            min = math.max(min, math.max(limitMin, int2.zero));
+            max = math.min(max, math.min(limitMax, new int2(Grid.Width - 1, Grid.Height - 1)));
 
             if (math.any(min > max)) return false;
 
@@ -480,6 +522,164 @@ namespace MiHordeTraffic.Pathing.FlowField
             }
 
             return changed;
+        }
+
+        /// <summary>
+        /// Whether cells that came into view when the grid moved are still waiting to be sampled.
+        /// </summary>
+        public bool HasUnsampled => _toSampleNext < _toSample.Count;
+
+        /// <summary>
+        /// How many cells that came into view when the grid moved are still waiting to be sampled.
+        /// </summary>
+        public int UnsampledCells => _toSample.Count - _toSampleNext;
+
+        /*
+         * Everything still inside the grid keeps what it knew: its ground, the obstacles on it, its congestion and its
+         * route to the goal. That is what lets a crowd carry on walking through a move without a pause. Only the strip
+         * that came into view starts empty, as no ground and no route, and is sampled afterwards by SampleSome.
+         *
+         * An expansion still in flight is waited for first. It was expanding the grid as it was, and its answer has to
+         * be slid over with everything else rather than land afterwards describing ground the grid has left.
+         */
+        /// <summary>
+        /// Moves the grid by whole cells, keeping everything known about the cells that are still inside it.
+        /// </summary>
+        /// <param name="offset">Cells to move by, positive towards larger grid x and z.</param>
+        public void Shift(int2 offset)
+        {
+            if (!IsBaked || offset.Equals(int2.zero)) return;
+
+            Complete();
+
+            int width = Grid.Width;
+            int height = Grid.Height;
+
+            HordeGridShift.Shift(_walkable, width, height, offset, (byte)0);
+            HordeGridShift.Shift(_walkableBaked, width, height, offset, (byte)0);
+            HordeGridShift.Shift(_sampled, width, height, offset, (byte)0);
+            HordeGridShift.Shift(_unsampled, width, height, offset, (byte)1);
+            HordeGridShift.Shift(_blocked, width, height, offset, 0);
+            HordeGridShift.Shift(_gated, width, height, offset, 0);
+            HordeGridShift.Shift(_cost, width, height, offset, 1f);
+            HordeGridShift.Shift(_integration, width, height, offset, float.MaxValue);
+            HordeGridShift.Shift(_height, width, height, offset, Grid.Origin.y);
+            HordeGridShift.Shift(_density, width, height, offset, 0f);
+
+            HordeGridInfo grid = Grid;
+
+            grid.Origin += new float3(offset.x * grid.CellSize, 0f, offset.y * grid.CellSize);
+            Grid = grid;
+
+            // Gathered again from scratch, because a second move before the first strip was done renumbers every cell in it.
+            _toSample.Clear();
+            _toSampleNext = 0;
+            _sampledMin = new int2(width, height);
+            _sampledMax = new int2(-1, -1);
+
+            for (int i = 0; i < _unsampled.Length; i++)
+            {
+                if (_unsampled[i] == 0) continue;
+
+                int2 cell = grid.CellAt(i);
+
+                _toSample.Add(i);
+                _sampledMin = math.min(_sampledMin, cell);
+                _sampledMax = math.max(_sampledMax, cell);
+            }
+
+            CountWalkable();
+        }
+
+        /// <summary>
+        /// Asks the walkability source about some of the cells that came into view, and lays the ground once all of them are done.
+        /// </summary>
+        /// <param name="source">What decides whether a cell is ground, already begun for this grid.</param>
+        /// <param name="budget">Most cells to sample in this call, or zero for all of them.</param>
+        /// <param name="edgeClearance">The same edge clearance the bake used.</param>
+        /// <returns>True when this call finished the batch and the new ground is in place.</returns>
+        public bool SampleSome(IHordeWalkabilitySource source, int budget, float edgeClearance)
+        {
+            if (!HasUnsampled) return false;
+
+            int end = budget > 0 ? math.min(_toSample.Count, _toSampleNext + budget) : _toSample.Count;
+
+            using (BAKE_MARKER.Auto())
+            {
+                for (int k = _toSampleNext; k < end; k++)
+                {
+                    int index = _toSample[k];
+                    bool ground = source.Sample(Grid.CentreOf(Grid.CellAt(index)), out float height);
+
+                    _unsampled[index] = 0;
+                    _sampled[index] = (byte)(ground ? 1 : 0);
+
+                    if (ground) _height[index] = height;
+                }
+            }
+
+            _toSampleNext = end;
+
+            if (HasUnsampled) return false;
+
+            RefreshGround(_sampledMin, _sampledMax, edgeClearance);
+
+            /*
+             * The bake treats the edge of the grid as a wall, so cells along it lose their clearance. After a move a
+             * different set of cells is on the edge, and the ones the grid kept were worked out when they were further in.
+             */
+            if (edgeClearance > 0f)
+            {
+                int reach = (int)math.ceil(edgeClearance / Grid.CellSize + .5f);
+                int2 last = new int2(Grid.Width - 1, Grid.Height - 1);
+
+                RefreshGround(int2.zero, new int2(last.x, reach - 1), edgeClearance, false);
+                RefreshGround(new int2(0, last.y - reach + 1), last, edgeClearance, false);
+                RefreshGround(int2.zero, new int2(reach - 1, last.y), edgeClearance, false);
+                RefreshGround(new int2(last.x - reach + 1, 0), last, edgeClearance, false);
+            }
+
+            CountWalkable();
+
+            _toSample.Clear();
+            _toSampleNext = 0;
+
+            return true;
+        }
+
+        /*
+         * Worked out again for the new strip and for a band beside it as wide as the clearance reaches, because the cells
+         * along the old edge were eroded as though the world ended there.
+         */
+        private void RefreshGround(int2 min, int2 max, float clearance, bool widen = true)
+        {
+            int reach = clearance > 0f ? (int)math.ceil(clearance / Grid.CellSize + .5f) : 0;
+            float clearanceSquared = clearance * clearance;
+            int grow = widen ? reach : 0;
+
+            min = math.max(min - grow, int2.zero);
+            max = math.min(max + grow, new int2(Grid.Width - 1, Grid.Height - 1));
+
+            for (int z = min.y; z <= max.y; z++)
+            for (int x = min.x; x <= max.x; x++)
+            {
+                int2 cell = new int2(x, z);
+                int index = Grid.IndexOf(cell);
+                bool ground = _sampled[index] != 0 && (reach == 0 || IsClearOfEdges(_sampled, cell, reach, clearanceSquared));
+
+                _walkableBaked[index] = (byte)(ground ? 1 : 0);
+                _walkable[index] = (byte)(ground && _blocked[index] == 0 ? 1 : 0);
+            }
+        }
+
+        private void CountWalkable()
+        {
+            int walkable = 0;
+
+            for (int i = 0; i < _walkable.Length; i++)
+                if (_walkable[i] != 0) walkable++;
+
+            WalkableCells = walkable;
         }
 
         /// <summary>
@@ -565,7 +765,12 @@ namespace MiHordeTraffic.Pathing.FlowField
 
             for (int z = min.y; z <= max.y; z++)
             for (int x = min.x; x <= max.x; x++)
-                if (_walkableBaked[Grid.IndexOf(new int2(x, z))] != 0) return true;
+            {
+                int index = Grid.IndexOf(new int2(x, z));
+
+                // Ground still waiting to be sampled after a move may well be there, so it is not reported as missing.
+                if (_walkableBaked[index] != 0 || _unsampled[index] != 0) return true;
+            }
 
             return false;
         }
@@ -605,11 +810,15 @@ namespace MiHordeTraffic.Pathing.FlowField
             if (_integrationBack.IsCreated) _integrationBack.Dispose();
             if (_height.IsCreated) _height.Dispose();
             if (_density.IsCreated) _density.Dispose();
+            if (_sampled.IsCreated) _sampled.Dispose();
+            if (_unsampled.IsCreated) _unsampled.Dispose();
             if (_heap.IsCreated) _heap.Dispose();
             if (_goalIndex.IsCreated) _goalIndex.Dispose();
 
             IsBuilt = false;
             WalkableCells = 0;
+            _toSample.Clear();
+            _toSampleNext = 0;
 
 #if UNITY_EDITOR
             LIVE.Remove(this);

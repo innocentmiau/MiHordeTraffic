@@ -162,6 +162,14 @@ namespace MiHordeTraffic.Movement
         [Tooltip("What bodies do when no route to the goal exists from where they stand. HOLD stands still. APPROACH walks at it regardless, pressing into whatever is in the way.")]
         [SerializeField] private HordeUnreachableGoal unreachableGoal = HordeUnreachableGoal.HOLD;
 
+        /*
+         * Walking is the default because it is what a body was already doing, and a body walking in from off screen looks
+         * like any other. Teleporting is for a grid that moves with the player, where a body left far behind would
+         * otherwise take a long time to catch up, and nobody can see it jump because it is off screen at both ends.
+         */
+        [Tooltip("What bodies outside the grid do, which happens when a script moves the grid away from them. WALK_TO_GRID walks straight at the nearest edge, through walls. TELEPORT_TO_GRID puts them on the nearest walkable cell inside, raising HordeAgent.Teleported.")]
+        [SerializeField] private HordeOutsideGrid outsideGrid = HordeOutsideGrid.WALK_TO_GRID;
+
         [Header("Advanced")]
         [SerializeField] private HordeFlowAdvanced advanced = new HordeFlowAdvanced();
 
@@ -240,6 +248,7 @@ namespace MiHordeTraffic.Movement
         private NativeArray<byte> _frozen;
         private NativeArray<byte> _settled;
         private NativeArray<byte> _stalled;
+        private NativeArray<byte> _teleported;
         private NativeArray<float> _stallTime;
         private NativeArray<float3> _lastPosition;
         private NativeArray<float> _speedSum;
@@ -554,6 +563,7 @@ namespace MiHordeTraffic.Movement
             if (_frozen.IsCreated) _frozen.Dispose();
             if (_settled.IsCreated) _settled.Dispose();
             if (_stalled.IsCreated) _stalled.Dispose();
+            if (_teleported.IsCreated) _teleported.Dispose();
             if (_stallTime.IsCreated) _stallTime.Dispose();
             if (_previousPositions.IsCreated) _previousPositions.Dispose();
             if (_heading.IsCreated) _heading.Dispose();
@@ -780,6 +790,8 @@ namespace MiHordeTraffic.Movement
                 ArriveRadius = arriveRadius,
                 ArriveTaper = arriveTaper,
                 ApproachUnreachableGoal = unreachableGoal == HordeUnreachableGoal.APPROACH,
+                TeleportOutsideGrid = outsideGrid == HordeOutsideGrid.TELEPORT_TO_GRID,
+                Teleported = _teleported,
                 Goal = driver.GoalArea,
                 RecoverySearchRadius = advanced.RecoverySearchRadius,
                 Positions = _positions,
@@ -970,6 +982,8 @@ namespace MiHordeTraffic.Movement
                  * Skipped rather than told it wants to move. Freezing already said it does not, and publishing
                  * arrival over the top would hand it straight back every frame.
                  */
+                if (_teleported[i] != 0) body.RaiseTeleported();
+
                 if (body.IsFrozen) continue;
 
                 body.SetWantsToMove(_arrived[i] == 0 && _stalled[i] == 0);
@@ -1031,6 +1045,64 @@ namespace MiHordeTraffic.Movement
 
             using (PUBLISH_MARKER.Auto())
                 PublishStopped();
+        }
+
+        /// <summary>
+        /// What bodies outside the grid do to get back onto it.
+        /// </summary>
+        public HordeOutsideGrid OutsideGrid => outsideGrid;
+
+        /// <summary>
+        /// Changes what bodies outside the grid do to get back onto it.
+        /// </summary>
+        /// <param name="value">Walk back in, or be put on the nearest walkable cell.</param>
+        public void SetOutsideGrid(HordeOutsideGrid value) => outsideGrid = value;
+
+        /*
+         * Congestion keeps its own per cell sums beside the field's arrays, and a list of the cells it is still tracking.
+         * They are slid over with the field so a jam stays on the ground it was measured on, and so a cell whose cost is
+         * still raised is still on the list that brings it back down. Called by the driver with no job in flight.
+         */
+        internal void OnGridShifted(HordeGridInfo before, int2 offset)
+        {
+            if (!_speedSum.IsCreated || _congestionCells != before.Count) return;
+
+            int width = before.Width;
+            int height = before.Height;
+
+            HordeGridShift.Shift(_speedSum, width, height, offset, 0f);
+            HordeGridShift.Shift(_referenceSum, width, height, offset, 1f);
+            HordeGridShift.Shift(_counts, width, height, offset, 0);
+            HordeGridShift.Shift(_occupancy, width, height, offset, 0);
+            HordeGridShift.Shift(_touched, width, height, offset, (byte)0);
+            HordeGridShift.Remap(_active, width, height, offset);
+        }
+
+        /*
+         * Everything that remembers where a body was is pointed at where it is now. Without it the jump reads as one very
+         * fast step: congestion prices the ground it crossed as flowing freely, and the stall timer and speed ramps carry
+         * on from a body that was somewhere else.
+         */
+        internal void ForgetMotion(HordeAgent body)
+        {
+            Complete();
+
+            int index = body.FlowIndex;
+
+            if (index < 0 || index >= _bodies.Count || _bodies[index] != body) return;
+
+            float3 position = driver ? driver.Plane.ToGrid(body.transform.position) : (float3)body.transform.position;
+
+            _currentSpeed[index] = 0f;
+            _openSpeed[index] = 0f;
+            _progress[index] = 0f;
+            _stallTime[index] = 0f;
+            _lastPosition[index] = position;
+            _positions[index] = position;
+            _previousPositions[index] = position;
+            _reference[index] = 0f;
+            _arrived[index] = 0;
+            _stalled[index] = 0;
         }
 
         /// <summary>
@@ -1164,6 +1236,7 @@ namespace MiHordeTraffic.Movement
             Replace(ref _frozen, capacity);
             Replace(ref _settled, capacity);
             Replace(ref _stalled, capacity);
+            Replace(ref _teleported, capacity);
 
             /*
              * Carried across rather than replaced. Dropping headings turned every body on the roster to face

@@ -1,7 +1,9 @@
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using Unity.AI.Navigation;
 using Unity.Mathematics;
+using MiHordeTraffic.Movement;
 using MiHordeTraffic.Tuning;
 using UnityEngine;
 using UnityEngine.AI;
@@ -110,6 +112,14 @@ namespace MiHordeTraffic.Pathing.FlowField
         [SerializeField] private bool bakeOnStart = true;
 
         /*
+         * Sampling is a call into the engine per cell on the main thread, so a large strip all at once is a hitch on the
+         * frame the grid moves. Spread out, the new ground arrives a few frames later instead, at the far edge of the grid
+         * where nothing is standing yet.
+         */
+        [Tooltip("Only used when a script moves the grid. Most new cells to sample in one frame, so moving it does not stutter. 0 samples them all on the frame it moves.")]
+        [SerializeField, Min(0)] private int cellsSampledPerFrame = 4096;
+
+        /*
          * Only read in 2D. Default rather than everything, because everything would include whatever layer the
          * bodies themselves are on, and a crowd standing on the map when it is baked would carve itself out of it.
          */
@@ -200,6 +210,14 @@ namespace MiHordeTraffic.Pathing.FlowField
 
         private readonly List<HordeBlockRequest> _blocks = new List<HordeBlockRequest>();
 
+        /*
+         * Every block that is still in force, so it can be laid again on cells it covers that were not in the grid when it
+         * arrived: ground that comes into view when the grid moves, or a whole grid baked again.
+         */
+        private readonly List<HordeBlockRequest> _activeBlocks = new List<HordeBlockRequest>();
+
+        private IHordeWalkabilitySource _sampler;
+
         private double _totalMilliseconds;
         private int _builds;
         private float _countdown;
@@ -210,6 +228,11 @@ namespace MiHordeTraffic.Pathing.FlowField
         private bool _dirty = true;
         private Transform _shapeSource;
         private HordeTarget _shape;
+
+        /// <summary>
+        /// Raised after a script moves the grid, with the driver and how far it moved in world units.
+        /// </summary>
+        public event Action<HordeFlowFieldDriver, Vector3> GridMoved;
 
         /// <summary>
         /// Whether something else is calling Rebuild, in which case the driver stops doing it on its own.
@@ -323,6 +346,12 @@ namespace MiHordeTraffic.Pathing.FlowField
 
             Stopwatch watch = Stopwatch.StartNew();
             _field.Bake(area, cellSize, CreateWalkabilitySource(), edgeClearance, Plane);
+            _sampler = null;
+
+            // A bake starts from bare ground, so everything still standing is laid on it again.
+            for (int i = 0; i < _activeBlocks.Count; i++)
+                _field.ApplyBlock(_activeBlocks[i].Area, obstacleClearance, 1, _activeBlocks[i].Kind);
+
             watch.Stop();
 
             ClearStats();
@@ -575,6 +604,12 @@ namespace MiHordeTraffic.Pathing.FlowField
              * Polled here as well as inside Rebuild, because a driven driver has its Rebuild called from the path
              * scheduler and a scheduler that goes away would otherwise leave the last expansion in flight for good.
              */
+            /*
+             * New ground is sampled before anything else, so on the frame it is finished the expansion below can already
+             * route across it.
+             */
+            SampleNewCells();
+
             if (Driven) TryPromoteBuild();
             else Rebuild(Time.deltaTime);
 
@@ -678,6 +713,168 @@ namespace MiHordeTraffic.Pathing.FlowField
         /// </summary>
         public int PendingBlocks => _blocks.Count;
 
+        /// <summary>
+        /// The area the grid covers right now, in world space.
+        /// </summary>
+        public Bounds GridBounds
+        {
+            get
+            {
+                if (!_field.IsBaked) return default;
+
+                HordeGridInfo grid = _field.Grid;
+                Vector3 size = new Vector3(grid.Width * grid.CellSize, 0f, grid.Height * grid.CellSize);
+
+                return Plane.ToWorld(new Bounds((Vector3)grid.Origin + new Vector3(size.x * .5f, 0f, size.z * .5f), size));
+            }
+        }
+
+        /// <summary>
+        /// The middle of the grid in world space.
+        /// </summary>
+        public Vector3 GridCentre => GridBounds.center;
+
+        /// <summary>
+        /// Whether cells that came into view when the grid last moved are still being sampled, so the new ground is not there yet.
+        /// </summary>
+        public bool IsSamplingGrid => _field.HasUnsampled;
+
+        /// <summary>
+        /// Whether a world position is inside the grid.
+        /// </summary>
+        /// <param name="position">World position.</param>
+        /// <returns>True when the grid has a cell there.</returns>
+        public bool IsInsideGrid(Vector3 position) => _field.IsBaked && _field.Grid.IndexOf(Plane.ToGrid(position)) >= 0;
+
+        /*
+         * Snapped to whole cells of the grid as it was baked, so a cell always covers the same patch of ground however
+         * often it moves. On a tile map that keeps every cell lined up with the tiles under it.
+         */
+        /// <summary>
+        /// Moves the grid so it is centred as near as whole cells allow on a world position. Nothing moves it otherwise.
+        /// </summary>
+        /// <param name="centre">Where the middle of the grid should be, in world space.</param>
+        /// <returns>How many cells it moved along each ground axis, which is zero when it was already there.</returns>
+        public Vector2Int MoveGrid(Vector3 centre)
+        {
+            if (!_field.IsBaked) return Vector2Int.zero;
+
+            HordeGridInfo grid = _field.Grid;
+            float2 wanted = ((float3)Plane.ToGrid(centre)).xz - new float2(grid.Width, grid.Height) * grid.CellSize * .5f;
+            int2 offset = (int2)math.round((wanted - grid.Origin.xz) / grid.CellSize);
+
+            ShiftGrid(new Vector2Int(offset.x, offset.y));
+
+            return new Vector2Int(offset.x, offset.y);
+        }
+
+        /*
+         * Everything already inside the grid is kept, so the crowd keeps its routes, obstacles stay blocked and congestion
+         * stays on the ground it was measured on. Only the strip that came into view is new, and it is sampled over the next
+         * frames, cellsSampledPerFrame at a time. Bodies that end up outside the grid are handled by HordeFlowMovement's
+         * Outside Grid setting.
+         *
+         * The crowd's jobs are finished first, because they read the grid and are about to have it changed under them.
+         */
+        /// <summary>
+        /// Moves the grid by whole cells. Nothing moves it otherwise.
+        /// </summary>
+        /// <param name="cells">Cells to move by. In 2D x is world X and y is world Y. In 3D x is world X and y is world Z.</param>
+        public void ShiftGrid(Vector2Int cells)
+        {
+            if (!_field.IsBaked || cells == Vector2Int.zero) return;
+
+            int2 offset = new int2(cells.x, cells.y);
+            HordeGridInfo before = _field.Grid;
+
+            ApplyPendingBlocks();
+
+            HordeFlowMovement movement = HordeFlowMovement.Instance;
+
+            if (movement) movement.CompletePending();
+
+            _field.Shift(offset);
+
+            if (movement && movement.Driver == this) movement.OnGridShifted(before, offset);
+
+            LayBlocksOnNewCells(before, offset);
+
+            _sampler = CreateWalkabilitySource();
+            _sampler.Begin(_field.Grid);
+            _dirty = true;
+
+            GridMoved?.Invoke(this, Plane.ToWorld(new float3(offset.x * before.CellSize, 0f, offset.y * before.CellSize)));
+        }
+
+        /*
+         * Split into two rectangles that do not overlap, the columns that came in and then the rows that came in beside
+         * them, so a corner covered by both is counted once.
+         */
+        private void LayBlocksOnNewCells(HordeGridInfo grid, int2 offset)
+        {
+            if (_activeBlocks.Count == 0) return;
+
+            int2 last = new int2(grid.Width - 1, grid.Height - 1);
+            int2 columnsMin = int2.zero;
+            int2 columnsMax = new int2(-1, last.y);
+            int2 rowsMin = int2.zero;
+            int2 rowsMax = new int2(last.x, -1);
+
+            if (offset.x > 0) columnsMin.x = math.max(grid.Width - offset.x, 0);
+            if (offset.x != 0) columnsMax.x = offset.x > 0 ? last.x : math.min(-offset.x, grid.Width) - 1;
+
+            if (offset.y > 0) rowsMin.y = math.max(grid.Height - offset.y, 0);
+            if (offset.y != 0) rowsMax.y = offset.y > 0 ? last.y : math.min(-offset.y, grid.Height) - 1;
+
+            // The rows leave out the columns already done.
+            if (offset.x > 0) rowsMax.x = columnsMin.x - 1;
+            else if (offset.x < 0) rowsMin.x = columnsMax.x + 1;
+
+            for (int i = 0; i < _activeBlocks.Count; i++)
+            {
+                HordeBlockRequest block = _activeBlocks[i];
+
+                if (columnsMax.x >= columnsMin.x) _field.ApplyBlock(block.Area, obstacleClearance, 1, block.Kind, columnsMin, columnsMax);
+                if (rowsMax.y >= rowsMin.y && rowsMax.x >= rowsMin.x) _field.ApplyBlock(block.Area, obstacleClearance, 1, block.Kind, rowsMin, rowsMax);
+            }
+        }
+
+        private void SampleNewCells()
+        {
+            if (!_field.HasUnsampled) return;
+
+            // The expansion reads ground heights straight from the grid, and sampling writes them.
+            TryPromoteBuild(true);
+
+            if (_sampler == null)
+            {
+                _sampler = CreateWalkabilitySource();
+                _sampler.Begin(_field.Grid);
+            }
+
+            if (!_field.SampleSome(_sampler, cellsSampledPerFrame, edgeClearance)) return;
+
+            _sampler = null;
+            _dirty = true;
+        }
+
+        private void Remember(HordeBlockRequest request)
+        {
+            if (request.Delta > 0)
+            {
+                _activeBlocks.Add(request);
+                return;
+            }
+
+            for (int i = 0; i < _activeBlocks.Count; i++)
+            {
+                if (_activeBlocks[i].Kind != request.Kind || _activeBlocks[i].Area != request.Area) continue;
+
+                _activeBlocks.RemoveAt(i);
+                return;
+            }
+        }
+
         private void ApplyPendingBlocks()
         {
             if (_blocks.Count == 0) return;
@@ -704,6 +901,7 @@ namespace MiHordeTraffic.Pathing.FlowField
                 HordeBlockRequest request = _blocks[i];
 
                 WarnIfGroundWasNeverThere(request);
+                Remember(request);
 
                 if (!_field.ApplyBlock(request.Area, obstacleClearance, request.Delta, request.Kind)) continue;
 
@@ -760,9 +958,12 @@ namespace MiHordeTraffic.Pathing.FlowField
          * Promoted when it happens to be finished rather than waited for. The main thread's share of an expansion
          * is now the swap at the end of it, whatever the grid costs to expand.
          */
-        private void TryPromoteBuild()
+        private void TryPromoteBuild(bool wait = false)
         {
-            if (!_field.TryComplete()) return;
+            if (!_field.HasPendingBuild) return;
+
+            if (wait) _field.Complete();
+            else if (!_field.TryComplete()) return;
 
             _totalMilliseconds += (Stopwatch.GetTimestamp() - _buildStart) * 1000d / Stopwatch.Frequency;
             _builds++;
