@@ -202,6 +202,51 @@ To move a body yourself, for example to bring one left far behind back in front 
 
 ---
 
+## Cost on slow PCs
+
+Add **`HordeDetail`** to the manager object. Without it the package behaves exactly as before, and disabling it switches everything below off again.
+
+### Less work off screen
+
+Bodies inside an area are updated every frame, exactly as without `HordeDetail`. Bodies outside it are moved and separated only every few frames (**Outside Interval**, 4 by default):
+
+- **They keep their real speed.** A body that waited four frames walks four frames of ground when it is due.
+- **No spikes.** Bodies are spread evenly over the frames, so with an interval of four a quarter of them are due on each frame.
+- **Nobody sees the change.** A body that walks into the area is at full rate on that same frame. Its first step there can be a few frames long, which is what the **Margin** is for. The default of 3 units covers a body walking at 3.5 for 16 frames at 60 FPS.
+- **Walls and jams still hold.** A long step is still cut up so it never crosses more than half a cell at once. Bodies that are waiting still block their cell for congestion, and still push their neighbours away.
+
+The area is what a camera shows on the ground (`CAMERA`, the main camera if none is set), or a box you set (`BOUNDS`). Both are worked out again every frame, so a camera that jumps is followed at once.
+
+```csharp
+HordeDetail detail = HordeDetail.Instance;
+
+detail.SetCamera(myCamera);           // or detail.SetArea(bounds), every time the box moves
+detail.SetMargin(4f);
+bool onScreen = detail.Contains(enemy.position);
+```
+
+### Adjusting to the PC
+
+Turn on **Adaptive** and set **Target Frame Rate** (0 uses `Application.targetFrameRate`, or 60). While the PC cannot hold it, detail goes down one level at a time:
+
+| Level | What changes |
+| --- | --- |
+| 0 | the settings as given |
+| 1 | bodies outside the area are updated half as often again |
+| 2 | the field rebuilds half as often |
+| 3 | the field rebuilds a third as often |
+| 4 | separation solves bodies inside the area every 2nd frame |
+| 5 | separation solves bodies inside the area every 3rd frame |
+
+Bodies inside the area always **move** every frame at every level. Between separation solves they keep the push they were given, so nothing jumps or stutters.
+
+- **It does not react to one slow frame.** The average over about a second has to stay too slow for 1.5 s, and it waits 2 s after each step.
+- **Going back up is a careful try.** With vSync or a frame limit, the frame time does not show how much room is left. So after holding the target for 5 s it tries one level up, and goes straight back if the frame rate drops. Each failed try doubles the wait, up to a minute.
+- **It does not go down when that would not help.** If the horde is under **Minimum Share** (10%) of the frame on the main thread, the slowdown is somewhere else. With **Frame Timing Stats** on in the Player settings, a frame held up by the graphics card is recognised too.
+- **Read it or set it yourself.** Use `Level`, `SetLevel(n)` (which switches Adaptive off) and `SetAdaptive(bool)`. Without an area, level 1 is skipped.
+
+---
+
 ## Height
 
 A step costs the real distance between two cell centres, so a hill is dearer than walking around it. Nothing to configure.

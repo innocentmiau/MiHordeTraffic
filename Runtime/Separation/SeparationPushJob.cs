@@ -64,6 +64,28 @@ namespace MiHordeTraffic.Separation
         [ReadOnly] public NativeArray<float4> Goals;
         [ReadOnly] public NativeArray<byte> WantsToMove;
         [ReadOnly] public NativeArray<byte> SettledPrevious;
+
+        /*
+         * What a body that is not solved this tick keeps. It still sits in the hash and still pushes its neighbours away, it just
+         * is not worked out again itself.
+         */
+        [ReadOnly] public NativeArray<float3> PushPrevious;
+
+        /*
+         * Each body's time since it was last solved, or below zero when it is not solved this tick. The push is capped by how much
+         * overlap it may undo over that time, so a body solved every fourth frame is held to four frames' worth, not one.
+         */
+        [ReadOnly] public NativeArray<float> Elapsed;
+
+        /*
+         * How many ticks that time covers. The settled hold counts ticks, so a body solved every fourth tick takes four off it at a
+         * time, and the hold lasts as long as it does for a body solved every tick.
+         */
+        [ReadOnly] public NativeArray<byte> ElapsedTicks;
+
+        // True when every body is solved this tick over Step, in which case Elapsed and ElapsedTicks were not written.
+        public bool AllDue;
+        public float Step;
         [ReadOnly] public NativeParallelMultiHashMap<int, int> Grid;
 
         public float CellSize;
@@ -71,7 +93,6 @@ namespace MiHordeTraffic.Separation
         public int3 CellRange;
         public float PushStrength;
         public float MaxPushSpeed;
-        public float InverseDeltaTime;
         public float ResolveFraction;
         public float OverlapTolerance;
 
@@ -91,6 +112,16 @@ namespace MiHordeTraffic.Separation
 
         public void Execute(int index)
         {
+            float elapsed = AllDue ? Step : Elapsed[index];
+
+            if (elapsed < 0f)
+            {
+                Push[index] = PushPrevious[index];
+                Settled[index] = SettledPrevious[index];
+                return;
+            }
+
+            float inverseDeltaTime = elapsed > 0f ? 1f / elapsed : 0f;
             float3 position = Positions[index] * PlaneMask;
             float4 goalData = Goals[index];
             float3 goal = goalData.xyz * PlaneMask;
@@ -106,7 +137,7 @@ namespace MiHordeTraffic.Separation
             for (int z = -CellRange.z; z <= CellRange.z; z++)
                 accumulated += PushFromCell(index, position, radius, goal, hasGoal, baseCell + new int3(x, y, z), ref blocking);
 
-            byte settled = ResolveSettled(index, wantsToMove, hasGoal, blocking);
+            byte settled = ResolveSettled(index, wantsToMove, hasGoal, blocking, AllDue ? (byte)1 : ElapsedTicks[index]);
 
             /*
              * Kept before the strength is applied, because this is the actual distance that needs undoing and the
@@ -131,7 +162,7 @@ namespace MiHordeTraffic.Separation
              * One disables the overlap clamp entirely and leaves only the speed cap, which is how this behaved
              * before the clamp existed. Anything lower limits a body to that fraction of its overlap per frame.
              */
-            float limit = ResolveFraction >= 1f ? MaxPushSpeed : math.min(MaxPushSpeed, overlap * ResolveFraction * InverseDeltaTime);
+            float limit = ResolveFraction >= 1f ? MaxPushSpeed : math.min(MaxPushSpeed, overlap * ResolveFraction * inverseDeltaTime);
             float speed = math.length(accumulated);
 
             Push[index] = speed > limit ? accumulated * (limit / speed) : accumulated;
@@ -237,7 +268,7 @@ namespace MiHordeTraffic.Separation
          * the agent several times a second. A body that says outright it is not trying to move needs none of that,
          * since that answer is not a measurement and does not wobble.
          */
-        private byte ResolveSettled(int index, bool wantsToMove, bool hasGoal, int blocking)
+        private byte ResolveSettled(int index, bool wantsToMove, bool hasGoal, int blocking, byte ticks)
         {
             if (!BlockingEnabled) return Write(index, 0, 0);
 
@@ -248,7 +279,7 @@ namespace MiHordeTraffic.Separation
             byte hold = SettledHold[index];
 
             if (blocking >= BlockingNeighbours) hold = SettledHoldTicks;
-            else if (hold > 0) hold--;
+            else hold = (byte)(hold > ticks ? hold - ticks : 0);
 
             return Write(index, hold, hold > 0 ? (byte)1 : (byte)0);
         }

@@ -5,6 +5,30 @@ All notable changes to this package are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0]
+
+Less cost on slow PCs. The field no longer rebuilds every frame while congestion is on, bodies off screen can be updated less often, and the horde can lower its own detail when the PC cannot hold its frame rate.
+
+### Fixed
+
+- **The refresh rate was ignored while congestion was on.** Congestion marked the field dirty every frame, and dirty meant rebuild now, so the field was rebuilt every frame: 60 a second at 60 FPS, even with two bodies. New congestion costs now only make the next regular rebuild a real one, so `BALANCED` rebuilds 4 times a second while the target stands still. Changed ground (obstacles, gates, a bake, a moved grid) still rebuilds at once. `HordeFlowFieldDriver.MarkCostsChanged()` is the new call for costs. `MarkDirty()` keeps meaning the ground changed.
+- **A body's stuck check divided by the wrong step.** It compared the distance walked with this frame's step rather than the step it was walked in, so a frame longer than the last one could read as a body slowing down. It now uses the body's own last step.
+- **Removing a body left some of its state in the slot.** Arrival, stall, speed reference and position for congestion in the mover, and radius, goal and position in separation, were not moved with the body swapped into the slot. They were rewritten every frame, so this only showed once bodies could skip frames, but it is fixed for everyone.
+
+### Added
+
+- **`HordeDetail`**, off unless it is in the scene.
+  - **Less work off screen.** Bodies inside an area (a camera's view or a box, plus a margin) are updated every frame as before. Bodies outside are moved and separated every few frames, spread evenly over the frames. They keep their real walking speed, are at full rate on the frame they enter the area, still block their cell for congestion and still push their neighbours away.
+  - **Adjusting to the PC.** With **Adaptive** on, detail goes down one level at a time while the target frame rate is not held: first off screen bodies less often, then fewer field rebuilds, and last separation less often on screen. Movement on screen stays every frame at every level. It ignores single slow frames, goes back up as a careful try with a growing wait after a failed one, and does not go down when the horde is a small part of the frame or the graphics card is the limit.
+  - `Level`, `SetLevel`, `SetAdaptive`, `SetCamera`, `SetArea`, `SetMargin`, `Contains`, and `HordeDetailLevels` to read what each level does.
+- **`HordeFlowFieldDriver.RebuildScale`**, how much longer the field waits between rebuilds at the current level.
+- **Profiler markers** `Separation.Notify`, `Separation.Roster`, `Separation.Kick` and `Detail.Due`, for the parts of `SeparationSystem.Update` that were outside every marker.
+
+### Changed
+
+- **Long steps are cut into substeps inside the move job, body by body**, instead of running the whole job several times with all but the last on the main thread. Each body's step is cut by its own speed, separation push included, so the half cell rule holds for it. `LastSubsteps` still reports what the quickest body needed.
+- **Public job structs changed fields.** `HordeFlowMoveJob` takes `FrameStep`, `Elapsed` and the substep settings in place of `DeltaTime` and `InverseDeltaTime`, `HordeCongestionGatherJob` takes `StepTime` in place of `DeltaTime`, and `SeparationPushJob` works out each body's time itself. Only code that schedules these jobs by hand is affected.
+
 ## [0.9.0]
 
 A grid that a script can move, for maps bigger than the grid. The package never moves it on its own.

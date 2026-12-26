@@ -30,6 +30,13 @@ namespace MiHordeTraffic.Movement
 
         [ReadOnly] public NativeArray<float3> Positions;
         [ReadOnly] public NativeArray<float3> Previous;
+
+        /*
+         * The time each body moved in its last update, zero for one that was skipped. A skipped body still counts towards how full
+         * its cell is and still adds the progress it last measured, so the cell's average does not change for it having waited,
+         * but its progress is only measured again once it has actually walked, and over the time it walked for.
+         */
+        [ReadOnly] public NativeArray<float> StepTime;
         [ReadOnly] public NativeArray<byte> Walkable;
         [ReadOnly] public NativeArray<float> Integration;
         [ReadOnly] public NativeArray<float> Reference;
@@ -49,16 +56,12 @@ namespace MiHordeTraffic.Movement
         public NativeArray<int> Occupancy;
 
         public int BodyCount;
-        public float DeltaTime;
         public float ProgressSmoothing;
         public HordeGoalArea Goal;
         public float ArriveRadiusSquared;
 
         public void Execute()
         {
-            float inverseDelta = DeltaTime > 0f ? 1f / DeltaTime : 0f;
-            float progressRate = math.saturate(ProgressSmoothing * DeltaTime);
-
             for (int i = 0; i < BodyCount; i++)
             {
                 float3 position = Positions[i];
@@ -109,11 +112,17 @@ namespace MiHordeTraffic.Movement
                  * and would mark its whole route as gloriously fast, or as one moving backwards just as fast and
                  * poison the average the other way.
                  */
-                float ceiling = reference * 2f;
-                float instant = math.clamp(math.dot(position.xz - Previous[i].xz, flow) * inverseDelta, -ceiling, ceiling);
-                float progress = math.lerp(Progress[i], instant, progressRate);
+                float stepTime = StepTime[i];
+                float progress = Progress[i];
 
-                Progress[i] = progress;
+                if (stepTime > 0f)
+                {
+                    float ceiling = reference * 2f;
+                    float instant = math.clamp(math.dot(position.xz - Previous[i].xz, flow) / stepTime, -ceiling, ceiling);
+
+                    progress = math.lerp(progress, instant, math.saturate(ProgressSmoothing * stepTime));
+                    Progress[i] = progress;
+                }
 
                 SpeedSum[cell] += math.max(progress, 0f);
                 ReferenceSum[cell] += reference;

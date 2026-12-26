@@ -4,6 +4,7 @@ using Unity.Jobs;
 using Unity.Mathematics;
 using Unity.Profiling;
 using UnityEngine;
+using MiHordeTraffic.Detail;
 using MiHordeTraffic.Pathing.FlowField;
 using UnityEngine.Jobs;
 
@@ -50,6 +51,7 @@ namespace MiHordeTraffic.Separation
         private static readonly ProfilerMarker COMPLETE_MARKER = new ProfilerMarker("MiHordeTraffic.Separation.Complete");
         private static readonly ProfilerMarker APPLY_MARKER = new ProfilerMarker("MiHordeTraffic.Separation.Apply");
         private static readonly ProfilerMarker TICK_MARKER = new ProfilerMarker("MiHordeTraffic.Separation.Tick");
+        private static readonly ProfilerMarker NOTIFY_MARKER = new ProfilerMarker("MiHordeTraffic.Separation.Notify");
 
         private readonly SeparationSettings _settings;
         private readonly List<ISeparationBody> _bodies = new List<ISeparationBody>();
@@ -77,6 +79,12 @@ namespace MiHordeTraffic.Separation
         private NativeParallelMultiHashMap<int, int> _grid;
 
         /*
+         * Which bodies are solved this tick. A body that is not keeps the push and the settled flag it was last given, and stays in
+         * the spatial hash, so its neighbours are still pushed away from it.
+         */
+        private readonly HordeDueRoster _due = new HordeDueRoster();
+
+        /*
          * Managed rather than native, and compared against the solve's output instead of being read from it,
          * because telling a body it is blocked is a main thread call and doing that for every body every frame
          * is the cost the batched hand off just finished removing. Blocking changes for a handful of bodies
@@ -101,6 +109,7 @@ namespace MiHordeTraffic.Separation
         private float _sinceTick;
         private int _resyncCursor;
         private float _largestRadius;
+        private NativeArray<float> _largestResult;
 
         /// <summary>
         /// The settings this group runs on, which is also what identifies it.
@@ -181,6 +190,15 @@ namespace MiHordeTraffic.Separation
             _transforms.Add(bodyTransform);
 
             /*
+             * Its radius goes in now as well, because a body that is not due copies its radius over from the last tick. Its position
+             * is deliberately not read here: the roster is drained while the mover's job is writing transforms, and reading one on the
+             * main thread waits for that whole job. A new body is due on its first tick anyway, so where it stands does not matter yet.
+             */
+            _radiiFront[index] = body.SeparationRadius;
+            _radiiBack[index] = body.SeparationRadius;
+            _due.Add(index);
+
+            /*
              * The push slots are cleared as well as the offset. A slot that a removed body used still holds that
              * body's last push, and the batched hand off runs over every transform rather than only the ones the
              * last solve covered, so a newly spawned agent landing on a recycled slot would be shoved by whatever
@@ -230,6 +248,18 @@ namespace MiHordeTraffic.Separation
             _settledHold[index] = _settledHold[last];
             _settledNotified[index] = _settledNotified[last];
             _pushed[index] = _pushed[last];
+
+            /*
+             * Rewritten for every body every tick until bodies could be skipped. A skipped body that took this slot would otherwise
+             * stand in the hash with the departed body's radius.
+             */
+            _positionsFront[index] = _positionsFront[last];
+            _positionsBack[index] = _positionsBack[last];
+            _radiiFront[index] = _radiiFront[last];
+            _radiiBack[index] = _radiiBack[last];
+            _goalsFront[index] = _goalsFront[last];
+            _goalsBack[index] = _goalsBack[last];
+            _due.Move(last, index);
             _bodies.RemoveAt(last);
             _transforms.RemoveAtSwapBack(index);
 
@@ -244,7 +274,9 @@ namespace MiHordeTraffic.Separation
         public void CompleteAndApply(float deltaTime)
         {
             CompletePending();
-            NotifySettledChanges();
+
+            using (NOTIFY_MARKER.Auto())
+                NotifySettledChanges();
 
             ApplyPushToBodies(deltaTime);
         }
@@ -274,6 +306,13 @@ namespace MiHordeTraffic.Separation
             using (TICK_MARKER.Auto())
             {
                 EnsureCapacity(_bodies.Count);
+
+                /*
+                 * Chosen from where bodies were at the last tick, which is as close as anything has without reading every transform
+                 * on the main thread. Every body is due while there is no HordeDetail.
+                 */
+                _due.Pick(_positionsFront, _bodies.Count, HordePlane.Active, false, HordeDetail.SeparationRates, step);
+
                 SampleRadii();
 
                 Schedule(new TransformSampleJob { Positions = _positionsBack }.Schedule(_transforms), step);
@@ -309,6 +348,7 @@ namespace MiHordeTraffic.Separation
             }
 
             DisposeBuffers();
+            _due.Dispose();
 
             if (_transforms.isCreated) _transforms.Dispose();
 
@@ -359,10 +399,20 @@ namespace MiHordeTraffic.Separation
 
             int count = math.min(_scheduledCount, _bodies.Count);
 
+            /*
+             * A fresh solve changed only the bodies it solved, so only they are told. The list is only good until the roster changes,
+             * which is after this, so a push handed out again on a frame with no solve goes over the whole roster as it always did.
+             */
+            bool onlyDue = _pushFresh && !_due.WasFull;
+            NativeList<int> due = _due.Due;
+
+            if (onlyDue) count = due.Length;
+
             using (APPLY_MARKER.Auto())
             {
-                for (int i = 0; i < count; i++)
+                for (int d = 0; d < count; d++)
                 {
+                    int i = onlyDue ? due[d] : d;
                     float3 push = _pushFront[i];
                     bool negligible = math.lengthsq(push) < NEGLIGIBLE_PUSH_SQUARED;
 
@@ -389,9 +439,19 @@ namespace MiHordeTraffic.Separation
         private void SampleRadii()
         {
             float largestRadius = 0f;
+            bool full = _due.WasFull;
+            NativeList<int> due = _due.Due;
+            int count = full ? _bodies.Count : due.Length;
 
-            for (int i = 0; i < _bodies.Count; i++)
+            /*
+             * Bodies that are not due keep last tick's radius, which their neighbours still read, and need nothing else: the goal and
+             * the wish to move are only read for the body's own solve.
+             */
+            if (!full) NativeArray<float>.Copy(_radiiFront, _radiiBack, _bodies.Count);
+
+            for (int d = 0; d < count; d++)
             {
+                int i = full ? d : due[d];
                 ISeparationBody body = _bodies[i];
                 float radius = body.SeparationRadius;
 
@@ -408,7 +468,20 @@ namespace MiHordeTraffic.Separation
                 largestRadius = math.max(largestRadius, radius);
             }
 
-            _largestRadius = largestRadius;
+            _largestRadius = full ? largestRadius : LargestRadius();
+        }
+
+        /*
+         * Across every body rather than only the ones read this tick, since the body that sets the largest radius may be one of the
+         * skipped ones, and the largest has to be able to shrink again when that body leaves.
+         */
+        private float LargestRadius()
+        {
+            if (!_largestResult.IsCreated) _largestResult = new NativeArray<float>(1, Allocator.Persistent);
+
+            new LargestRadiusJob { Radii = _radiiBack, Count = _bodies.Count, Result = _largestResult }.Run();
+
+            return _largestResult[0];
         }
 
         /*
@@ -423,10 +496,21 @@ namespace MiHordeTraffic.Separation
              * Returning early here instead left every one of them stopped for good, with nothing that would ever
              * tell them otherwise.
              */
+            if (!_pushFresh) return;
+
             int count = math.min(_scheduledCount, _bodies.Count);
 
-            for (int i = 0; i < count; i++)
+            /*
+             * Only a fresh solve can change anything, and only for the bodies it solved. Skipped bodies carried their flag over.
+             */
+            bool onlyDue = !_due.WasFull;
+            NativeList<int> due = _due.Due;
+
+            if (onlyDue) count = due.Length;
+
+            for (int d = 0; d < count; d++)
             {
+                int i = onlyDue ? due[d] : d;
                 bool blocked = _settledFront[i] != 0;
                 if (_settledNotified[i] == blocked) continue;
 
@@ -435,7 +519,7 @@ namespace MiHordeTraffic.Separation
             }
         }
 
-        private void Schedule(JobHandle dependency, float deltaTime)
+        private void Schedule(JobHandle dependency, float step)
         {
             _scheduledCount = _bodies.Count;
 
@@ -465,13 +549,17 @@ namespace MiHordeTraffic.Separation
                 Goals = _goalsBack,
                 WantsToMove = _wantsToMoveBack,
                 SettledPrevious = _settledFront,
+                PushPrevious = _pushFront,
+                Elapsed = _due.Elapsed,
+                ElapsedTicks = _due.ElapsedTicks,
+                AllDue = _due.AllDue,
+                Step = step,
                 Grid = _grid,
                 CellSize = cellSize,
                 PlaneMask = planeMask,
                 CellRange = (int3)planeMask,
                 PushStrength = _settings.PushStrength,
                 MaxPushSpeed = _settings.MaxPushSpeed,
-                InverseDeltaTime = deltaTime > 0f ? 1f / deltaTime : 0f,
                 ResolveFraction = _settings.ResolveFraction,
                 OverlapTolerance = _settings.OverlapTolerance,
                 DetourEnabled = _settings.DetourEnabled,
@@ -529,6 +617,8 @@ namespace MiHordeTraffic.Separation
             {
                 NativeArray<float3>.Copy(_positionsFront, positionsFront, _capacity);
                 NativeArray<float3>.Copy(_positionsBack, positionsBack, _capacity);
+                NativeArray<float>.Copy(_radiiFront, radiiFront, _capacity);
+                NativeArray<float>.Copy(_radiiBack, radiiBack, _capacity);
                 NativeArray<float3>.Copy(_pushFront, pushFront, _capacity);
                 NativeArray<float3>.Copy(_pushBack, pushBack, _capacity);
                 NativeArray<float4>.Copy(_goalsFront, goalsFront, _capacity);
@@ -559,6 +649,7 @@ namespace MiHordeTraffic.Separation
             _settledBack = settledBack;
             _settledHold = settledHold;
             _grid = new NativeParallelMultiHashMap<int, int>(capacity, Allocator.Persistent);
+            _due.EnsureCapacity(capacity, _capacity);
             _capacity = capacity;
         }
 
@@ -578,6 +669,7 @@ namespace MiHordeTraffic.Separation
             if (_settledBack.IsCreated) _settledBack.Dispose();
             if (_settledHold.IsCreated) _settledHold.Dispose();
             if (_grid.IsCreated) _grid.Dispose();
+            if (_largestResult.IsCreated) _largestResult.Dispose();
         }
 
     }

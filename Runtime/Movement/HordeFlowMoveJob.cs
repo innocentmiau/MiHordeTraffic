@@ -142,6 +142,30 @@ namespace MiHordeTraffic.Movement
         [ReadOnly] public NativeArray<float> Density;
 
         /*
+         * How much time each body moves this frame, or below zero for a body that is skipped. Every body's own number rather than
+         * one for the crowd, because a body off screen that waited four frames moves four frames' worth when it is due, and
+         * everything that scales by time, its speed ramps, its stall timer, how far it may turn, has to use that.
+         */
+        [ReadOnly] public NativeArray<float> Elapsed;
+
+        // True when every body moves this frame's step, in which case Elapsed was not written and is not read.
+        public bool AllDue;
+
+        // The time each body moved this frame, zero when skipped, for the congestion gather to read next frame.
+        [WriteOnly] public NativeArray<float> StepTime;
+
+        // The length of each body's last movement step, which its speed check divides by.
+        [NativeDisableParallelForRestriction] public NativeArray<float> LastStep;
+
+        /*
+         * A body's time is cut into pieces short enough that it never crosses more than half a cell in one, for the same reason
+         * the whole frame used to be: the check that keeps bodies out of walls samples where a step ends.
+         */
+        public bool SubdivideLongSteps;
+        public int MaximumSubsteps;
+        public float StepAllowance;
+
+        /*
          * Whose movement is suspended. Read rather than the bodies being taken off the roster, because the roster
          * is also what the congestion pass counts, and a body that stops being counted stops blocking the ground
          * it is standing on.
@@ -211,15 +235,17 @@ namespace MiHordeTraffic.Movement
         public float JamFill;
         public float MinimumSpeedFraction;
 
-        public float DeltaTime;
-        public float InverseDeltaTime;
+        // This frame's step, which is what a body moving every frame in one piece uses, so its turn limit is worked out once.
+        public float FrameStep;
         public float Acceleration;
         public float Deceleration;
         public float StallFraction;
         public float TurnSpeed;
+        public float HeadingTurnRate;
         /*
-         * Cosine and sine of how far a body may turn in one step, which is the same for all of them, so it is
-         * worked out once on the way in rather than five thousand times inside the job.
+         * Cosine and sine of how far a body may turn in one frame's step, which is the same for every body moving
+         * every frame in one piece, so it is worked out once on the way in rather than five thousand times inside the
+         * job. A body whose step is a different length works out its own.
          */
         public float TurnLimitCos;
         public float TurnLimitSin;
@@ -450,18 +476,23 @@ namespace MiHordeTraffic.Movement
          * follows what is actually achievable instead. Deceleration is allowed to be sharper than acceleration
          * because running into a crowd should register immediately while leaving one can afford to be gradual.
          */
-        private float ResolveSpeed(int index, float3 position, float2 heading, float desired, out float achieved)
+        private float ResolveSpeed(int index, float3 position, float2 heading, float desired, float deltaTime, out float achieved)
         {
             float current = CurrentSpeed[index];
+            float lastStep = LastStep[index];
 
-            achieved = math.dot(position.xz - LastPosition[index].xz, heading) * InverseDeltaTime;
+            /*
+             * Divided by the step the distance was walked in, which is the last one this body took, not this one.
+             */
+            achieved = lastStep > 0f ? math.dot(position.xz - LastPosition[index].xz, heading) / lastStep : 0f;
 
             LastPosition[index] = position;
+            LastStep[index] = deltaTime;
 
             bool stalled = current > .01f && achieved < current * StallFraction;
             float target = stalled ? math.max(achieved, 0f) : desired;
 
-            float limit = (target > current ? Acceleration : Deceleration) * DeltaTime;
+            float limit = (target > current ? Acceleration : Deceleration) * deltaTime;
 
             current = math.clamp(target, current - limit, current + limit);
             CurrentSpeed[index] = current;
@@ -485,16 +516,28 @@ namespace MiHordeTraffic.Movement
         /// <summary>
         /// Turns a heading towards a desired direction at a limited rate, the short way round.
         /// </summary>
-        private float2 TurnTowards(float2 heading, float2 desired)
+        private static float2 TurnTowards(float2 heading, float2 desired, float2 limit)
         {
             if (heading.Equals(float2.zero)) return desired;
 
-            if (math.dot(heading, desired) >= TurnLimitCos) return desired;
+            if (math.dot(heading, desired) >= limit.x) return desired;
 
             float cross = heading.x * desired.y - heading.y * desired.x;
-            float sin = cross >= 0f ? TurnLimitSin : -TurnLimitSin;
+            float sin = cross >= 0f ? limit.y : -limit.y;
 
-            return new float2(heading.x * TurnLimitCos - heading.y * sin, heading.x * sin + heading.y * TurnLimitCos);
+            return new float2(heading.x * limit.x - heading.y * sin, heading.x * sin + heading.y * limit.x);
+        }
+
+        /// <summary>
+        /// How many pieces a body's time has to be cut into so that it never crosses more than half a cell in one.
+        /// </summary>
+        private int SubstepsFor(int index, float elapsed)
+        {
+            if (!SubdivideLongSteps) return 1;
+
+            float reach = elapsed * math.max(Speed[index], math.length(Push[index]));
+
+            return math.clamp((int)math.ceil(reach / StepAllowance), 1, MaximumSubsteps);
         }
 
         /// <summary>
@@ -517,8 +560,22 @@ namespace MiHordeTraffic.Movement
         public void Execute(int index, TransformAccess transform)
         {
             float3 position = Plane.ToGrid(transform.position);
+            float elapsed = AllDue ? FrameStep : Elapsed[index];
 
             Teleported[index] = 0;
+
+            /*
+             * Skipped this frame. Its position is still written, because the two position buffers are swapped every frame and the
+             * congestion pass counts every body into the cell it stands in. Everything else it holds is left as it was.
+             */
+            if (elapsed < 0f)
+            {
+                Positions[index] = position;
+                StepTime[index] = 0f;
+                return;
+            }
+
+            StepTime[index] = elapsed;
 
             /*
              * Everything that costs is below this, so a frozen body pays a transform read and a branch. Its
@@ -559,9 +616,55 @@ namespace MiHordeTraffic.Movement
                 Arrived[index] = 0;
                 Stalled[index] = 0;
                 StallTime[index] = 0f;
+                LastStep[index] = 0f;
                 Teleported[index] = 1;
                 return;
             }
+
+            int substeps = SubstepsFor(index, elapsed);
+            float deltaTime = elapsed / substeps;
+            float2 limit = new float2(TurnLimitCos, TurnLimitSin);
+
+            if (deltaTime != FrameStep)
+            {
+                math.sincos(HeadingTurnRate * deltaTime, out float limitSin, out float limitCos);
+                limit = new float2(limitCos, limitSin);
+            }
+
+            float3 start = position;
+            bool steering = false;
+            bool turning = false;
+
+            for (int piece = 0; piece < substeps; piece++)
+                position = Advance(index, position, deltaTime, limit, out steering, out turning);
+
+            /*
+             * Not written when the body is already there, and the saving is the write rather than the maths.
+             * Unity's transform system does its work for transforms that changed, so handing a body back the
+             * position it already holds costs the same as moving it.
+             *
+             * A settled crowd is where this pays. A body that has arrived is asked for no speed, and a settled
+             * one whose neighbours are far enough away is handed no push either, since anything under a
+             * millimetre a second is never delivered at all. What was left was the same three floats written
+             * over themselves, for most of the crowd, every frame.
+             */
+            if (math.distancesq(position, start) > SETTLED_MOVEMENT_SQUARED) transform.position = Plane.ToWorld(position);
+
+            Positions[index] = position;
+
+            Face(index, transform, steering, turning, elapsed);
+        }
+
+        /*
+         * One piece of a body's movement: where the field and the push take it in a step of the given length, refused or slid
+         * where the ground does not allow it. Returns where it ends up, and leaves writing the transform to the caller.
+         */
+        /// <summary>
+        /// Moves a body by one step and returns where it ends up.
+        /// </summary>
+        private float3 Advance(int index, float3 position, float deltaTime, float2 limit, out bool steering, out bool turning)
+        {
+            int cell = Grid.IndexOf(position);
 
             /*
              * Arrival is measured against the goal rather than left to the field, because the field points at the
@@ -615,13 +718,13 @@ namespace MiHordeTraffic.Movement
              * turning at all. Separation is deliberately not part of it: being shoved does not change where a body
              * is facing, and letting it turn a body is the whole of the shaking.
              */
-            float steering = 0f;
+            float steeringSpeed = 0f;
 
             /*
              * Turning without walking, which is what a body that has arrived does when the thing it arrived at
              * moves around it. Kept apart from steering because steering is a speed and this is a permission.
              */
-            bool turning = false;
+            turning = false;
 
             /*
              * Taken out before the clears below, because both are last frame's value and both are read again inside
@@ -692,7 +795,7 @@ namespace MiHordeTraffic.Movement
 
                 if (!steer.Equals(float2.zero))
                 {
-                    float2 heading = TurnTowards(Heading[index], steer);
+                    float2 heading = TurnTowards(Heading[index], steer, limit);
 
                     Heading[index] = heading;
 
@@ -710,11 +813,11 @@ namespace MiHordeTraffic.Movement
                      * walking pace it cannot physically have reached yet. It rises at the acceleration limit and
                      * falls only when the body genuinely wants less, never because something is in its way.
                      */
-                    float openSpeed = math.min(open, previousOpenSpeed + Acceleration * DeltaTime);
+                    float openSpeed = math.min(open, previousOpenSpeed + Acceleration * deltaTime);
 
                     OpenSpeed[index] = openSpeed;
                     Reference[index] = openSpeed;
-                    steering = openSpeed;
+                    steeringSpeed = openSpeed;
 
                     /*
                      * Applied to the speed the body is driven at and deliberately not to Reference above it.
@@ -725,7 +828,7 @@ namespace MiHordeTraffic.Movement
                      */
                     float drive = Settled[index] != 0 ? SettledDriveScale : 1f;
 
-                    float speed = ResolveSpeed(index, position, heading, open * drive * CrowdFactor(position, flow, cell), out float achieved);
+                    float speed = ResolveSpeed(index, position, heading, open * drive * CrowdFactor(position, flow, cell), deltaTime, out float achieved);
 
                     velocity += new float3(heading.x, 0f, heading.y) * speed;
 
@@ -741,7 +844,7 @@ namespace MiHordeTraffic.Movement
                      */
                     bool stalling = openSpeed > STEERING_EPSILON && achieved < openSpeed * StallSpeedFraction;
 
-                    float stalled = stalling ? previousStallTime + DeltaTime : 0f;
+                    float stalled = stalling ? previousStallTime + deltaTime : 0f;
 
                     StallTime[index] = stalled;
                     Stalled[index] = (byte)(stalled >= StallSettleDelay ? 1 : 0);
@@ -799,14 +902,14 @@ namespace MiHordeTraffic.Movement
                      * A recovering body still turns, and still turns at a limited rate, so walking back onto
                      * described ground does not look like a body snapping round on the spot.
                      */
-                    float2 heading = TurnTowards(Heading[index], math.normalizesafe(rescue.xz, Heading[index]));
+                    float2 heading = TurnTowards(Heading[index], math.normalizesafe(rescue.xz, Heading[index]), limit);
 
                     Heading[index] = heading;
 
                     float open = Speed[index];
 
                     OpenSpeed[index] = open;
-                    steering = open;
+                    steeringSpeed = open;
 
                     /*
                      * Driven through the same speed resolve as a body with a route, which this branch skipped
@@ -821,7 +924,7 @@ namespace MiHordeTraffic.Movement
                      * ground, it is a crowd being compressed, which is what it looked like.
                      */
                     float drive = Settled[index] != 0 ? SettledDriveScale : 1f;
-                    float speed = ResolveSpeed(index, position, heading, open * drive, out float achieved);
+                    float speed = ResolveSpeed(index, position, heading, open * drive, deltaTime, out float achieved);
 
                     velocity += new float3(heading.x, 0f, heading.y) * speed;
 
@@ -843,7 +946,7 @@ namespace MiHordeTraffic.Movement
                     if (onWalkable)
                     {
                         bool stalling = open > STEERING_EPSILON && achieved < open * StallSpeedFraction;
-                        float stalled = stalling ? previousStallTime + DeltaTime : 0f;
+                        float stalled = stalling ? previousStallTime + deltaTime : 0f;
 
                         StallTime[index] = stalled;
                         Stalled[index] = (byte)(stalled >= StallSettleDelay ? 1 : 0);
@@ -851,7 +954,7 @@ namespace MiHordeTraffic.Movement
                 }
             }
 
-            float3 step = velocity * DeltaTime;
+            float3 step = velocity * deltaTime;
             float3 next = position + step;
             int nextCell = Grid.IndexOf(next);
             bool nextWalkable = Steppable(cell, nextCell);
@@ -909,38 +1012,31 @@ namespace MiHordeTraffic.Movement
                  * body being jostled across one of those boundaries pops between two heights every frame.
                  */
                 if (FollowGround) next.y = HordeGroundHeight.At(Grid, Walkable, Height, next, nextCell);
-
-                /*
-                 * Not written when the body is already there, and the saving is the write rather than the maths.
-                 * Unity's transform system does its work for transforms that changed, so handing a body back the
-                 * position it already holds costs the same as moving it.
-                 *
-                 * A settled crowd is where this pays. A body that has arrived is asked for no speed, and a settled
-                 * one whose neighbours are far enough away is handed no push either, since anything under a
-                 * millimetre a second is never delivered at all. What was left was the same three floats written
-                 * over themselves, for most of the crowd, every frame.
-                 */
-                if (math.distancesq(next, position) > SETTLED_MOVEMENT_SQUARED) transform.position = Plane.ToWorld(next);
             }
-            else if (!onWalkable)
+            else if (onWalkable)
             {
                 /*
                  * A body the grid cannot describe is allowed to move onto ground it says nothing about, because
-                 * refusing that is what stranded it. Its height is left alone until it reaches a cell that has one.
+                 * refusing that is what stranded it, so only a body on walkable ground is held where it is. Its
+                 * height is left alone until it reaches a cell that has one.
                  *
                  * Asked of walkability alone, not of reachability. A body that can simply not get to the goal from
                  * where it stands is not stranded, it is waiting, and it stays on the walkable side of the wall.
                  */
-                if (math.distancesq(next, position) > SETTLED_MOVEMENT_SQUARED) transform.position = Plane.ToWorld(next);
-            }
-            else
-            {
                 next = position;
             }
 
-            Positions[index] = next;
             Arrived[index] = (byte)(arrived ? 1 : 0);
+            steering = steeringSpeed > STEERING_EPSILON;
 
+            return next;
+        }
+
+        /// <summary>
+        /// Turns the body to show its heading, the way the scene asks for.
+        /// </summary>
+        private void Face(int index, TransformAccess transform, bool steering, bool turning, float elapsed)
+        {
             /*
              * Turned towards the heading rather than towards the velocity, and only while the body is actually
              * trying to go somewhere.
@@ -956,7 +1052,7 @@ namespace MiHordeTraffic.Movement
              * body with nothing to steer towards holds the rotation it has, which is what a person who has stopped
              * walking does.
              */
-            if (steering <= STEERING_EPSILON && !turning) return;
+            if (!steering && !turning) return;
 
             float2 aim = Heading[index];
 
@@ -993,7 +1089,7 @@ namespace MiHordeTraffic.Movement
              */
             if (math.abs(math.dot(current.value, want.value)) >= FACING_SETTLED_DOT) return;
 
-            transform.rotation = math.slerp(current, want, math.saturate(TurnSpeed * DeltaTime));
+            transform.rotation = math.slerp(current, want, math.saturate(TurnSpeed * elapsed));
         }
 
         /*

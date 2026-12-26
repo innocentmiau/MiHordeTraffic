@@ -165,7 +165,35 @@ None of this is used by the flow field, which has no per body work at all. It ex
 
 ---
 
-## 8. Measuring honestly
+## 8. Less work where nobody is looking
+
+`HordeDetail` updates bodies outside an area every few frames instead of every frame. The idea is old and simple. What makes it hard is everything in the mover that quietly assumed every body moves every frame.
+
+**One time step for the whole crowd.** The move job was handed one delta time, one inverse and one precomputed turn limit. A body that waited four frames has to move four frames of time, so each body now gets its own elapsed time. The speed ramps, the stall timer and the turn limit all scale by it, and a body whose step is not the frame's works out its own turn limit.
+
+**Substeps moved into the job.** Long frames used to be cut up by running the whole job several times, with all but the last on the main thread. A body that waited covers more ground than the frame does, so each body now cuts its own time into pieces of at most half a cell. That keeps the wall check honest for it, and a long frame no longer blocks the main thread.
+
+**Speed measured against the wrong step.** A body decides it is stuck by comparing how far it got with how far it meant to go. It divided the distance by this frame's step, which is the same as the last step only while every step is alike. A body leaving the area takes a one frame step and then a four frame step, and divided by the longer one it looked like it had slowed to a quarter, so it gave up. It now divides by the step the distance was actually walked in.
+
+**Congestion read a pause as a jam.** The gather divides the way each body walked by one frame. A skipped body walks nothing, so it would read as stuck for three frames and then four times too fast for one, and the crowd would detour around jams that do not exist. Now every body counts towards how full its cell is every frame, but its progress is only measured after it has really moved, and over the time it moved for.
+
+**Double buffers.** Positions are swapped every frame, so a skipped body still writes its position. Separation swaps its push and settled buffers, so a skipped body copies its own across, and it stays in the spatial hash so its neighbours are still pushed away from it. The settled hold counts solves rather than seconds, so a body solved every fourth tick takes four off it at a time.
+
+**Slots are not identities.** Removing a body swaps the last one into its place. Choosing who is due by slot number would pick some bodies twice and starve others whenever anybody despawns, so each body gets a phase when it joins and carries it when it moves slot. Several arrays that were rewritten for every body every frame, and so never needed moving, now have to move too.
+
+### Adjusting to the PC
+
+The governor lowers detail in the order a player would notice it least: bodies off screen first, then the field rebuilding less often, and separation on screen last. Movement on screen is never thinned out.
+
+Going down is easy to judge: the smoothed frame time stays over the target. Going up is not, because with vSync or a frame cap a PC with plenty of room and a PC with none both show the target exactly. So going up is a trial. It waits for a while at the target, tries one level up, and goes back if that does not hold, waiting twice as long before the next try. It also refuses to go down when the horde's own main thread time is a small part of the frame, since then the time is going somewhere thinning out the crowd cannot reach.
+
+### Rebuilds while congestion is on
+
+Before 0.10.0, congestion marked the field dirty every frame so the driver would not skip a rebuild for having nothing new. Dirty also meant "rebuild now", so with congestion on the field was rebuilt every frame whatever the refresh rate said: 60 a second at 60 FPS, even with two bodies on the map. Changed costs now only stop the next regular rebuild from being skipped. Changed ground still rebuilds at once.
+
+---
+
+## 9. Measuring honestly
 
 The whole comparison harness exists because a claim like "35% faster" is worthless unless it can be checked.
 
@@ -182,7 +210,7 @@ rather than trusting a stopwatch.
 
 ---
 
-## 9. Techniques considered and not used
+## 10. Techniques considered and not used
 
 **RVO / ORCA.** Predictive avoidance, solving for velocities that avoid collisions before they happen. Better looking than reactive separation and considerably more expensive. Reactive plus a spatial hash was enough here.
 
@@ -197,7 +225,7 @@ rather than trusting a stopwatch.
 
 ---
 
-## 10. Things that turned out to matter more than expected
+## 11. Things that turned out to matter more than expected
 
 **Thresholds have to be derived, not typed.** `jamOccupancy` was set to 6, then to 3.5, both of which are more bodies than a one metre cell can physically contain given a half metre radius, so crowd slowing and half of congestion were unreachable while looking perfectly configured. The fix was to compute capacity from the radius and cell size and express thresholds as fractions of it. Any threshold typed in absolute units silently stops being reachable the moment something else changes.
 
@@ -209,7 +237,7 @@ rather than trusting a stopwatch.
 
 ---
 
-## 11. 2D, and why it is not a second package
+## 12. 2D, and why it is not a second package
 
 The flow field, congestion, separation and jobs never depended on there being a third dimension. The grid was always two dimensional with height as a lookup, so a top down 2D level is the same problem: a floor with walls in it, drawn on XY instead of XZ.
 

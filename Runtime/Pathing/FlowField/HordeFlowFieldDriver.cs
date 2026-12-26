@@ -226,6 +226,8 @@ namespace MiHordeTraffic.Pathing.FlowField
         private bool _hasLastGoal;
         private long _buildStart;
         private bool _dirty = true;
+        private bool _costsChanged;
+        private float _rebuildScale = 1f;
         private Transform _shapeSource;
         private HordeTarget _shape;
 
@@ -641,9 +643,31 @@ namespace MiHordeTraffic.Pathing.FlowField
         public float MaximumSlope => maximumSlope;
 
         /// <summary>
-        /// Says the field is out of date, so the next interval actually rebuilds it rather than skipping.
+        /// Says the ground changed, so the field is rebuilt as soon as the minimum interval allows rather than at the next interval.
         /// </summary>
         public void MarkDirty() => _dirty = true;
+
+        /*
+         * Kept apart from MarkDirty because the two want different timing. Ground that changes is something somebody did, usually
+         * while watching, so it rebuilds at once. Congestion costs change a little every frame for as long as there is a crowd, and
+         * treating that as dirty rebuilt the field every frame whatever the refresh rate said: sixty a second at sixty frames, even
+         * with two bodies on the map. New costs only stop the next regular rebuild from being skipped as having nothing to change.
+         */
+        /// <summary>
+        /// Says the traversal costs changed, so the next regular rebuild goes ahead even when the goal has not moved.
+        /// </summary>
+        public void MarkCostsChanged() => _costsChanged = true;
+
+        /*
+         * Set by HordeDetail when the PC cannot hold its frame rate. Scales the two intervals and leaves the distance alone, so a
+         * moving target still redraws as often as the slower clock allows rather than also waiting to get further away.
+         */
+        /// <summary>
+        /// How much longer than the refresh rate says the field waits between rebuilds. One is the refresh rate as set.
+        /// </summary>
+        public float RebuildScale => _rebuildScale;
+
+        internal void SetRebuildScale(float value) => _rebuildScale = math.max(value, 1f);
 
         /*
          * Resolved every time rather than cached, so a target that is swapped, resized or knocked over is described
@@ -1006,7 +1030,7 @@ namespace MiHordeTraffic.Pathing.FlowField
              */
             bool due = _countdown <= 0f || _dirty;
             bool moved = _hasLastGoal
-                && _sinceRebuild >= minimumRebuildInterval
+                && _sinceRebuild >= minimumRebuildInterval * _rebuildScale
                 && math.distancesq(goal.xz, _lastGoal.xz) >= rebuildDistance * rebuildDistance;
 
             if (!due && !moved) return false;
@@ -1023,15 +1047,16 @@ namespace MiHordeTraffic.Pathing.FlowField
              * a target parented to something that jitters in the last decimal place does not read as movement.
              */
             if (!_dirty
+                && !_costsChanged
                 && _field.IsBuilt
                 && _hasLastGoal
                 && math.distancesq(goal.xz, _lastGoal.xz) <= STATIONARY_EPSILON_SQUARED)
             {
-                _countdown = rebuildInterval;
+                _countdown = rebuildInterval * _rebuildScale;
                 return false;
             }
 
-            _countdown = rebuildInterval;
+            _countdown = rebuildInterval * _rebuildScale;
             _sinceRebuild = 0f;
             _lastGoal = goal;
             _hasLastGoal = true;
@@ -1039,6 +1064,7 @@ namespace MiHordeTraffic.Pathing.FlowField
             if (!_field.Schedule(GoalArea, directionMode, 8, maximumSlope, gatePenalty)) return false;
 
             _dirty = false;
+            _costsChanged = false;
             _buildStart = Stopwatch.GetTimestamp();
 
             return true;

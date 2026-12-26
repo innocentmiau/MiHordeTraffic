@@ -1,6 +1,8 @@
 using System.Collections.Generic;
+using MiHordeTraffic.Detail;
 using Unity.Collections;
 using Unity.Jobs;
+using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.Serialization;
 
@@ -29,6 +31,13 @@ namespace MiHordeTraffic.Separation
 
         private static readonly List<ISeparationBody> PENDING_REGISTER = new List<ISeparationBody>();
         private static readonly List<ISeparationBody> PENDING_UNREGISTER = new List<ISeparationBody>();
+
+        /*
+         * The two parts of Update that sat outside every marker, which made the Tick and Apply rows add up to well under the
+         * system's own row. Kicking the workers is the one that can show on slow cores: it is the main thread waking them up.
+         */
+        private static readonly ProfilerMarker ROSTER_MARKER = new ProfilerMarker("MiHordeTraffic.Separation.Roster");
+        private static readonly ProfilerMarker KICK_MARKER = new ProfilerMarker("MiHordeTraffic.Separation.Kick");
 
         private static SeparationSystem _instance;
 
@@ -145,6 +154,15 @@ namespace MiHordeTraffic.Separation
 
         private void Update()
         {
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+
+            Step();
+
+            HordeDetail.AddMainThreadTime(start);
+        }
+
+        private void Step()
+        {
             float deltaTime = Time.deltaTime;
 
             /*
@@ -155,18 +173,24 @@ namespace MiHordeTraffic.Separation
             for (int i = 0; i < _groups.Count; i++)
                 _groups[i].CompleteAndApply(deltaTime);
 
-            DrainPendingRoster();
+            using (ROSTER_MARKER.Auto())
+                DrainPendingRoster();
 
             for (int i = 0; i < _groups.Count; i++)
                 _groups[i].TickIfDue();
 
-            JobHandle.ScheduleBatchedJobs();
+            using (KICK_MARKER.Auto())
+                JobHandle.ScheduleBatchedJobs();
         }
 
         private void LateUpdate()
         {
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+
             for (int i = 0; i < _groups.Count; i++)
                 _groups[i].LateTick();
+
+            HordeDetail.AddMainThreadTime(start);
         }
 
         private void OnDestroy()

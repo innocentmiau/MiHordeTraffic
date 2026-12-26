@@ -47,7 +47,11 @@ namespace MiHordeTraffic.Benchmark
             "MiHordeTraffic.Movement.Publish",
             "MiHordeTraffic.Separation.Tick",
             "MiHordeTraffic.Separation.Complete",
-            "MiHordeTraffic.Separation.Apply"
+            "MiHordeTraffic.Separation.Apply",
+            "MiHordeTraffic.Separation.Notify",
+            "MiHordeTraffic.Separation.Roster",
+            "MiHordeTraffic.Separation.Kick",
+            "MiHordeTraffic.Detail.Due"
         };
 
         private readonly ProfilerRecorder[] _recorders = new ProfilerRecorder[PHASE_NAMES.Length];

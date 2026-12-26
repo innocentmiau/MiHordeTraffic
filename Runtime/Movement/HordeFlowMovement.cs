@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using MiHordeTraffic.Detail;
 using MiHordeTraffic.Pathing.FlowField;
 using MiHordeTraffic.Tuning;
 using Unity.Collections;
@@ -256,6 +257,23 @@ namespace MiHordeTraffic.Movement
         private NativeArray<float> _reference;
         private NativeArray<int> _counts;
         private NativeArray<int> _occupancy;
+
+        /*
+         * The time each body actually moved in its last update, zero for one that was skipped. The congestion gather reads it a
+         * frame later to turn the distance a body walked into a speed, so a body that waited four frames and then walked four
+         * frames of ground is measured over four frames, and one that did not move at all is not measured as stuck.
+         */
+        private NativeArray<float> _stepTime;
+
+        /*
+         * The length of each body's last movement step, which its speed check divides the distance by. It used to divide by this
+         * frame's step, which is the same number while every frame is alike and every body moves every frame, and is not once a
+         * body's steps can be one frame long on screen and four frames long off it.
+         */
+        private NativeArray<float> _lastStep;
+
+        // Which bodies are moved this frame, and how much time each one makes up.
+        private readonly HordeDueRoster _due = new HordeDueRoster();
 
         /*
          * Which cells the congestion pass is still tracking, and a flag per cell saying so. Everything congestion
@@ -577,13 +595,25 @@ namespace MiHordeTraffic.Movement
             if (_occupancy.IsCreated) _occupancy.Dispose();
             if (_touched.IsCreated) _touched.Dispose();
             if (_active.IsCreated) _active.Dispose();
+            if (_stepTime.IsCreated) _stepTime.Dispose();
+            if (_lastStep.IsCreated) _lastStep.Dispose();
 
+            _due.Dispose();
             _bodies.Clear();
 
             if (_instance == this) _instance = null;
         }
 
         private void Update()
+        {
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+
+            Step();
+
+            HordeDetail.AddMainThreadTime(start);
+        }
+
+        private void Step()
         {
             Complete();
             DrainRoster();
@@ -598,6 +628,16 @@ namespace MiHordeTraffic.Movement
              * the whole map as congested.
              */
             float step = math.min(Time.deltaTime, advanced.MaximumStep * math.max(Time.timeScale, .0001f));
+
+            /*
+             * Every body is due while there is no HordeDetail, so the loops below walk the whole roster as they always did. With one,
+             * they walk only the bodies being moved this frame, and the rest keep what they were last given.
+             */
+            _due.Pick(_positions, _bodies.Count, driver.Plane, true, HordeDetail.MovementRates, step);
+
+            NativeList<int> due = _due.Due;
+            bool full = _due.WasFull;
+            int dueCount = full ? _bodies.Count : due.Length;
 
             float radiusSum = 0f;
             float fastest = 0f;
@@ -619,8 +659,9 @@ namespace MiHordeTraffic.Movement
 
             using (GATHER_MARKER.Auto())
             {
-                for (int i = 0; i < _bodies.Count; i++)
+                for (int d = 0; d < dueCount; d++)
                 {
+                    int i = full ? d : due[d];
                     HordeAgent body = _bodies[i];
 
                     /*
@@ -650,7 +691,7 @@ namespace MiHordeTraffic.Movement
                 }
             }
 
-            _cellCapacity = CapacityFor(radiusSum / _bodies.Count, field.Grid.CellSize);
+            if (dueCount > 0) _cellCapacity = CapacityFor(radiusSum / dueCount, field.Grid.CellSize);
 
             using (SCHEDULE_MARKER.Auto())
             {
@@ -670,27 +711,14 @@ namespace MiHordeTraffic.Movement
                 JobHandle dependency = ScheduleOccupancy(field, step);
 
                 /*
-                 * All but the last substep are run to completion here, and only the final one is left in flight for
-                 * LateUpdate to join. That keeps the ordinary single substep case exactly as it was, scheduled once
-                 * and overlapped with the rest of the frame, and pays the synchronous cost only while the clock is
-                 * pushed past what one step can carry.
+                 * Cut into substeps inside the job, body by body, rather than by running the whole job several times here. A body
+                 * that waited a few frames covers a few frames of ground in one update, and the half cell rule has to hold for that
+                 * body's step rather than for the frame's. It also means a long frame no longer runs every substep but the last on
+                 * the main thread. This number is what the quickest body on the roster needed this frame, kept for reading.
                  */
-                int substeps = SubstepsFor(step, fastest, field.Grid.CellSize);
-                float substep = step / substeps;
+                LastSubsteps = SubstepsFor(step, fastest, field.Grid.CellSize);
 
-                LastSubsteps = substeps;
-
-                /*
-                 * Cleared after the first schedule, whichever one that turns out to be, because a dependency that
-                 * has already been joined is not one any later job needs to carry.
-                 */
-                for (int i = 1; i < substeps; i++)
-                {
-                    ScheduleMove(field, substep, dependency).Complete();
-                    dependency = default;
-                }
-
-                _handle = ScheduleMove(field, substep, dependency);
+                _handle = ScheduleMove(field, step, dependency);
             }
 
             _scheduled = true;
@@ -744,10 +772,10 @@ namespace MiHordeTraffic.Movement
         }
 
         /// <summary>
-        /// Schedules one movement step over the whole roster.
+        /// Schedules this frame's movement over the whole roster.
         /// </summary>
         /// <param name="field">The field to read.</param>
-        /// <param name="step">How much time this step covers.</param>
+        /// <param name="step">How much time this frame covers.</param>
         /// <param name="dependency">Work that has to finish before the mover may touch the buffers, or default for none.</param>
         /// <returns>The handle to join.</returns>
         private JobHandle ScheduleMove(GridFlowField field, float step, JobHandle dependency)
@@ -766,18 +794,25 @@ namespace MiHordeTraffic.Movement
                 Height = field.Height,
                 Push = _push,
                 Speed = _speed,
+                Elapsed = _due.Elapsed,
+                AllDue = _due.AllDue,
+                StepTime = _stepTime,
+                LastStep = _lastStep,
+                SubdivideLongSteps = advanced.SubdivideLongSteps,
+                MaximumSubsteps = math.max(advanced.MaximumSubsteps, 1),
+                StepAllowance = math.max(field.Grid.CellSize * .5f, .01f),
                 Density = field.Density,
                 SlowInCrowds = slowInCrowds,
                 CellCapacity = _cellCapacity,
                 ComfortableFill = comfortableFill,
                 JamFill = jamFill,
                 MinimumSpeedFraction = minimumSpeedFraction,
-                DeltaTime = step,
-                InverseDeltaTime = step > 0f ? 1f / step : 0f,
+                FrameStep = step,
                 Acceleration = acceleration,
                 Deceleration = deceleration,
                 StallFraction = stallFraction,
                 TurnSpeed = turnSpeed,
+                HeadingTurnRate = headingTurnRate,
                 TurnLimitCos = math.cos(headingTurnRate * step),
                 TurnLimitSin = math.sin(headingTurnRate * step),
                 RequireFacing = requireFacing,
@@ -808,7 +843,14 @@ namespace MiHordeTraffic.Movement
             .Schedule(_transforms, dependency);
         }
 
-        private void LateUpdate() => Complete();
+        private void LateUpdate()
+        {
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+
+            Complete();
+
+            HordeDetail.AddMainThreadTime(start);
+        }
 
         /*
          * Measured before the move rather than after it, so it reads last frame's travel against the positions the
@@ -822,11 +864,12 @@ namespace MiHordeTraffic.Movement
 
             /*
              * Told rather than inferred, because the driver skips an expansion when nothing about it would change
-             * and it cannot see the cost array being rewritten from here. Only congestion counts: the crowd slowing
+             * and it cannot see the cost array being rewritten from here. Told as costs rather than as dirty ground,
+             * so it lets the next regular rebuild go ahead instead of asking for one every frame. Only congestion counts: the crowd slowing
              * reads Density, which the expansion does not, so a crowd that only slows itself changes nothing the
              * field would draw differently.
              */
-            if (congestionEnabled && driver) driver.MarkDirty();
+            if (congestionEnabled && driver) driver.MarkCostsChanged();
 
             EnsureCongestionCapacity(field.Grid.Count);
 
@@ -856,6 +899,7 @@ namespace MiHordeTraffic.Movement
                 Grid = field.Grid,
                 Positions = _positions,
                 Previous = _previousPositions,
+                StepTime = _stepTime,
                 Walkable = field.Walkable,
                 Integration = field.Integration,
                 Mode = driver.DirectionMode,
@@ -868,7 +912,6 @@ namespace MiHordeTraffic.Movement
                 Counts = _counts,
                 Occupancy = _occupancy,
                 BodyCount = _bodies.Count,
-                DeltaTime = step,
                 ProgressSmoothing = progressSmoothing,
                 Goal = driver.GoalArea,
                 ArriveRadiusSquared = arriveRadius * arriveRadius
@@ -972,10 +1015,18 @@ namespace MiHordeTraffic.Movement
          * nothing seeded, nothing spread, and every body in it pressed at full speed into the back of the one in
          * front for as long as the jam lasted. Being stuck is the second reason, and it is the common one.
          */
+        /*
+         * Only the bodies moved this frame. A skipped body's arrival, stall and teleport flags are the ones it already published.
+         */
         private void PublishStopped()
         {
-            for (int i = 0; i < _bodies.Count; i++)
+            NativeList<int> due = _due.Due;
+            bool full = _due.WasFull;
+            int count = full ? _bodies.Count : due.Length;
+
+            for (int d = 0; d < count; d++)
             {
+                int i = full ? d : due[d];
                 HordeAgent body = _bodies[i];
 
                 /*
@@ -1103,6 +1154,9 @@ namespace MiHordeTraffic.Movement
             _reference[index] = 0f;
             _arrived[index] = 0;
             _stalled[index] = 0;
+            _stepTime[index] = 0f;
+            _lastStep[index] = 0f;
+            _due.Forget(index);
         }
 
         /// <summary>
@@ -1147,7 +1201,16 @@ namespace MiHordeTraffic.Movement
             _settled[slot] = 0;
             _stalled[slot] = 0;
             _stallTime[slot] = 0f;
-            _lastPosition[slot] = driver ? driver.Plane.ToGrid(body.transform.position) : (float3)body.transform.position;
+            _teleported[slot] = 0;
+            _stepTime[slot] = 0f;
+            _lastStep[slot] = 0f;
+
+            float3 position = driver ? driver.Plane.ToGrid(body.transform.position) : (float3)body.transform.position;
+
+            _lastPosition[slot] = position;
+            _positions[slot] = position;
+            _previousPositions[slot] = position;
+            _due.Add(slot);
 
             body.FlowIndex = slot;
             _bodies.Add(body);
@@ -1183,6 +1246,20 @@ namespace MiHordeTraffic.Movement
             _progress[index] = _progress[last];
             _stallTime[index] = _stallTime[last];
             _lastPosition[index] = _lastPosition[last];
+
+            /*
+             * These were rewritten for every body every frame, so a body swapped into a slot only held the departed body's values
+             * until its own update. A skipped body is not updated, and would have carried the departed body's arrival, its speed
+             * reference and its position for congestion until it was.
+             */
+            _positions[index] = _positions[last];
+            _previousPositions[index] = _previousPositions[last];
+            _reference[index] = _reference[last];
+            _arrived[index] = _arrived[last];
+            _stalled[index] = _stalled[last];
+            _stepTime[index] = _stepTime[last];
+            _lastStep[index] = _lastStep[last];
+            _due.Move(last, index);
             _bodies.RemoveAt(last);
             _transforms.RemoveAtSwapBack(index);
 
@@ -1229,13 +1306,8 @@ namespace MiHordeTraffic.Movement
 
             Replace(ref _push, capacity);
             Replace(ref _speed, capacity);
-            Replace(ref _positions, capacity);
-            Replace(ref _previousPositions, capacity);
-            Replace(ref _reference, capacity);
-            Replace(ref _arrived, capacity);
             Replace(ref _frozen, capacity);
             Replace(ref _settled, capacity);
-            Replace(ref _stalled, capacity);
             Replace(ref _teleported, capacity);
 
             /*
@@ -1251,6 +1323,19 @@ namespace MiHordeTraffic.Movement
             Grow(ref _lastPosition, capacity, _capacity);
             Grow(ref _stallTime, capacity, _capacity);
 
+            /*
+             * Carried too now that a body can be skipped. A skipped body keeps the position, arrival and stall flags and speed
+             * reference it had, and dropping them on growth would hand it zeroes until its next update.
+             */
+            Grow(ref _positions, capacity, _capacity);
+            Grow(ref _previousPositions, capacity, _capacity);
+            Grow(ref _reference, capacity, _capacity);
+            Grow(ref _arrived, capacity, _capacity);
+            Grow(ref _stalled, capacity, _capacity);
+            Grow(ref _stepTime, capacity, _capacity);
+            Grow(ref _lastStep, capacity, _capacity);
+
+            _due.EnsureCapacity(capacity, _capacity);
             _capacity = capacity;
         }
 
